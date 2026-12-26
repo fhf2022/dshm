@@ -17,6 +17,7 @@ const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const { createDeviceScreen, validBundleFilter } = require('./dshm-device-screen.cjs');
 
 const HANDSHAKE_CMD = 1;
 const AUTH_NONE = 0;
@@ -538,10 +539,6 @@ function flattenLayout(node, out, selected, includeIds, webRootId) {
 }
 
 /** 读取当前界面布局树（可见节点）。 */
-function validBundleFilter(filter) {
-  return filter === undefined || (typeof filter === 'string' && filter.length <= 128 &&
-    /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*$/.test(filter));
-}
 
 async function observe(port, options) {
   const opts = options || {};
@@ -596,108 +593,6 @@ function rememberFrame(port, opts, result) {
   if (observations.size >= 8) observations.delete(observations.keys().next().value);
   observations.set(result.snapshotId, { port, host: opts.host || '127.0.0.1', filter: opts.bundle,
     includeWindow: opts.includeWindow === true, capturedAt: result.capturedAt, result });
-}
-
-// 仅供动作后变化检测。截图尺寸与物理屏幕尺寸不同，按同一轮回执中的显示器映射窗口。
-const SAMPLE_WIDTH = 300, SAMPLE_HEIGHT = 200;
-function screenRegion(header, windows, bundlePid) {
-  const display = /^process: display (\d+), file type: jpeg, width: (\d+), height: (\d+)\s*$/m.exec(header);
-  const focus = [...windows.matchAll(/^Focus window:[ \t]*(\d+)[ \t]*\r?$/gm)];
-  if (!display || focus.length !== 1) return null;
-  const id = focus[0][1], w = Number(display[2]), h = Number(display[3]);
-  if (!(w > 0 && h > 0 && w <= 32768 && h <= 32768)) return null;
-  const balls = [];
-  let rect;
-  // WindowName DisplayId Pid WinId Type Mode Flag ZOrd Orientation [x y w h] [offset] [scale pivot]
-  for (const line of windows.split('\n')) {
-    const row = /^\s*(.+?)\s+(\d+)\s+(\d+)\s+(\d+)\s+\d+\s+\d+\s+\S+\s+-?\d+\s+-?\d+\s+\[\s*(-?\d+)\s+(-?\d+)\s+(\d+)\s+(\d+)\s*\](.*)$/.exec(line.trimEnd());
-    if (!row || row[2] !== display[1] || (row[4] !== id && row[1] !== 'DshFloatingBall')) continue;
-    const [x, y, width, height] = row.slice(5, 9).map(Number);
-    if (!width || !height) continue;
-    const box = { left: x, top: y, right: x + width, bottom: y + height };
-    if (row[1] === 'DshFloatingBall') { balls.push(box); continue; }
-    // 变换中的窗口无法靠原始矩形可靠定位，交回布局读取。
-    if (bundlePid !== undefined && row[3] !== bundlePid) return null;
-    if (rect || !/^\s*\[\s*0\s+0\s*\]\s*\[\s*1(?:\.0+)?\s+1(?:\.0+)?\s+/.test(row[9])) return null;
-    rect = box;
-  }
-  if (!rect) return null;
-  const geometry = [display[1], w, h, rect.left, rect.top, rect.right, rect.bottom].join(',');
-  return { id, w, h, rect, balls, geometry };
-}
-
-function screenSamples(gray, region) {
-  const { id, w, h, rect, balls, geometry } = region;
-  const sx = w / SAMPLE_WIDTH, sy = h / SAMPLE_HEIGHT;
-  const samples = new Uint8Array(SAMPLE_WIDTH * SAMPLE_HEIGHT);
-  const left = Math.max(3, Math.ceil(rect.left / sx) + 1);
-  const top = Math.max(7, Math.ceil(rect.top / sy) + 1);
-  const right = Math.min(SAMPLE_WIDTH - 3, Math.floor(rect.right / sx) - 1);
-  const bottom = Math.min(SAMPLE_HEIGHT - 7, Math.floor(rect.bottom / sy) - 1);
-  let valid = 0;
-  // 0 表示遮罩，真实黑色映射为 1。比较相邻两帧时只使用两帧都有效的位置。
-  for (let y = top; y < bottom; y++) {
-    const row = y * SAMPLE_WIDTH;
-    for (let i = row + left; i < row + right; i++) {
-      samples[i] = gray[i] || 1;
-      valid++;
-    }
-  }
-  for (const ball of balls) {
-    const x1 = Math.max(left, Math.floor(ball.left / sx) - 2);
-    const x2 = Math.min(right, Math.ceil(ball.right / sx) + 2);
-    const y1 = Math.max(top, Math.floor(ball.top / sy) - 2);
-    const y2 = Math.min(bottom, Math.ceil(ball.bottom / sy) + 2);
-    for (let y = y1; y < y2; y++) {
-      const row = y * SAMPLE_WIDTH;
-      for (let i = row + x1; i < row + x2; i++) {
-        if (samples[i]) valid--;
-        samples[i] = 0;
-      }
-    }
-  }
-  if (valid < 64) return { ok: false, code: 'screen_region' };
-  return { ok: true, window: id, geometry, masked: true, samples };
-}
-
-async function sampleScreen(port, opts, loadSharp) {
-  try {
-    opts.signal?.throwIfAborted();
-    if (!validBundleFilter(opts.bundle)) return { ok: false, code: 'screen_scope' };
-    const sharp = loadSharp();
-    if (typeof sharp !== 'function' || sharp.dshmSharpLoadError) return { ok: false, code: 'screen_decoder' };
-    const file = '/data/local/tmp/dshm_screen_' + crypto.randomBytes(16).toString('hex') + '.jpeg';
-    // 从窗口表核对请求包名对应的唯一进程。子进程、多实例或不确定时回退真实布局。
-    const scope = opts.bundle ? " && echo DSHM_PID && toybox pidof '" + opts.bundle + "'" : '';
-    // HDC 只返回 UTF-8 文本。退出或中断时只清理本次的随机文件。
-    const cmd = "umask 077; trap 'toybox rm -f " + file + "' EXIT; trap 'exit 1' HUP INT TERM; " +
-      'snapshot_display -w 300 -h 200 -f ' + file + ' && test -s ' + file +
-      ' && test "$(toybox wc -c < ' + file + ')" -le 131072' +
-      ' && echo DSHM_SAMPLE && toybox base64 ' + file + ' && toybox rm -f ' + file +
-      " && echo && echo DSHM_WINDOWS && hidumper -s WindowManagerService -a '-a'" + scope;
-    const reply = await runShell(port, cmd, { ...opts, onDispatch: undefined });
-    opts.signal?.throwIfAborted();
-    if (!reply.ok) return { ok: false, code: 'screen_capture' };
-    const parts = reply.output.split(/^DSHM_(?:SAMPLE|WINDOWS|PID)\r?$/m);
-    if (parts.length !== (scope ? 4 : 3)) return { ok: false, code: 'screen_capture' };
-    const region = screenRegion(parts[0], parts[2], parts[3]?.trim());
-    if (!region) return { ok: false, code: 'screen_window' };
-    const encoded = parts[1].replace(/\s/g, '');
-    if (!encoded.length || encoded.length > 174764 || encoded.length % 4 ||
-        !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return { ok: false, code: 'screen_image' };
-    const image = Buffer.from(encoded, 'base64');
-    if (image[0] !== 0xff || image[1] !== 0xd8 || image.at(-2) !== 0xff || image.at(-1) !== 0xd9) {
-      return { ok: false, code: 'screen_image' };
-    }
-    const { data, info } = await sharp(image, { limitInputPixels: SAMPLE_WIDTH * SAMPLE_HEIGHT })
-      .greyscale().raw().toBuffer({ resolveWithObject: true });
-    opts.signal?.throwIfAborted();
-    if (info.width !== SAMPLE_WIDTH || info.height !== SAMPLE_HEIGHT || info.channels !== 1 ||
-        data.length !== SAMPLE_WIDTH * SAMPLE_HEIGHT) return { ok: false, code: 'screen_size' };
-    return screenSamples(data, region);
-  } catch {
-    return { ok: false, code: opts.signal?.aborted ? 'screen_cancelled' : 'screen_unavailable' };
-  }
 }
 
 // 仅在宿主核对过布局和窗口后使用。未知回执不能降级重试，避免重复输入。
@@ -798,10 +693,13 @@ async function swipe(port, params, options) {
   return runShell(port, `uitest uiInput swipe ${x1} ${y1} ${x2} ${y2}`, opts);
 }
 
-const ALLOWED_KEYS = new Set(['Back', 'Home', 'Power']);
+const ALLOWED_KEYS = new Set(['Back', 'Home', 'Power', 'Enter']);
 /** 按键。 */
 async function key(port, name, options) {
-  if (!ALLOWED_KEYS.has(name)) return { ok: false, error: 'key 只允许 Back/Home/Power' };
+  if (!ALLOWED_KEYS.has(name)) return { ok: false, error: 'key 只允许 Back/Home/Power/Enter' };
+  if (name === 'Enter') {
+    return require('./dshm-device-input.cjs').performAction({ runShell }, port, options || {}, { action: 'key', key: 'ENTER' });
+  }
   return runShell(port, `uitest uiInput keyEvent ${name}`, options || {});
 }
 
@@ -1244,10 +1142,8 @@ function registerDeviceControl(ctx, options) {
       return null;
     }
     const fast = require('./dshm-device-fast.cjs').createDeviceFast(ctx, {
-      observe, rememberFrame, swipe, tap, runShell, createHdcSession, diag,
-      ...(typeof opts.loadSharp === 'function' && {
-        sampleScreen: (port, options) => sampleScreen(port, options, opts.loadSharp),
-      }),
+      observe, rememberFrame, swipe, tap, inputText, key, runShell, createHdcSession, diag,
+      ...(typeof opts.loadSharp === 'function' && createDeviceScreen({ runShell, observe, loadSharp: opts.loadSharp })),
       refreshFrame: require('./dshm-device-inspector.cjs').refreshFrame,
     });
     ctx.webServer.register({

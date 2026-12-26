@@ -5,6 +5,7 @@ const { createHash } = require('node:crypto');
 const { setTimeout: wait } = require('node:timers/promises');
 const { pageIntent, pageNumber, accepts, predict, sampleDelay } = require('./dshm-interaction.cjs');
 const { localTap, browserAddress, addressHit } = require('./dshm-device-local.cjs');
+const { createVision } = require('./dshm-device-vision.cjs');
 
 function rect(bounds) {
   const match = /^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$/.exec(bounds);
@@ -473,6 +474,7 @@ function frameSampler(io) {
 
 function createDeviceFast(ctx, io) {
   const sampler = frameSampler(io);
+  const vision = createVision(io);
   const sessions = new Map();
   const speech = new Map();
   let owner, source, connection, endpoint;
@@ -498,6 +500,7 @@ function createDeviceFast(ctx, io) {
     lease.controller.abort();
   }
   function stop(sid, steering = false) {
+    vision.clear(sid);
     sampler.cancel(sid);
     sampler.clearReference(sid);
     if (!sid || source?.sid === sid) discard();
@@ -513,11 +516,12 @@ function createDeviceFast(ctx, io) {
   // 语音有了初步文字才暂停输入。只有真正进入收件箱的新指令才能淘汰已登记的调用。
   // 空轮释放后仍须走原有的画面复核；中断过写操作时，须先读新画面，不能重放。
   function holdSpeech(sid) {
+    vision.clear(sid);
     sampler.cancel(sid);
     sampler.clearReference(sid);
     const ticket = Symbol();
     speech.set(sid, ticket);
-    if (owner && owner.sid === sid && owner.action !== 'observe') {
+    if (owner && owner.sid === sid && !['observe', 'screen'].includes(owner.action)) {
       const state = sessions.get(sid);
       if (state) state.needsObservation = true;
       interrupt(owner, 'speech');
@@ -834,7 +838,8 @@ function createDeviceFast(ctx, io) {
 
   async function run(port, p, base, response, ordinary) {
     // 诊断只记已知动作和固定原因。不能把工具参数、会话标识或设备原始错误写入日志。
-    const action = ['observe', 'tap', 'swipe', 'key', 'input', 'launch', 'exec'].includes(p.action) ? p.action : 'unknown';
+    const action = ['observe', 'tap', 'swipe', 'key', 'input', 'launch', 'exec', 'screen', 'actions'].includes(p.action) ? p.action : 'unknown';
+    const visual = action === 'screen' || action === 'actions';
     const deny = (code, message, extra) => {
       io.diag?.('device-fast ' + JSON.stringify({ action, status: code, action_sent: false, ...extra }));
       return error(code, message);
@@ -855,15 +860,15 @@ function createDeviceFast(ctx, io) {
       return deny('instruction_pending', '已暂停设备操作，等待用户的新指令生效。请勿重试旧动作。',
         { reason: state.steering?.pending.size ? 'steer' : 'paused' });
     }
-    if (speech.has(sid) && action !== 'observe') {
+    if (speech.has(sid) && !['observe', 'screen'].includes(action)) {
       return deny('instruction_pending', '正在接收语音，暂不执行输入。可读取当前窗口，勿重复已派发的操作。', { reason: 'speech' });
     }
     if (matched) state.calls.delete(id);
-    if (sid && id && !matched) return deny('stale_call', '旧指令的工具调用已失效，请根据最新消息重新判断。');
-    if (state?.needsObservation && ['tap', 'swipe', 'input', 'key'].includes(p.action)) {
+    if (((sid && id) || visual) && !matched) return deny('stale_call', '旧指令的工具调用已失效，请根据最新消息重新判断。');
+    if (state?.needsObservation && ['tap', 'swipe', 'input', 'key', 'actions'].includes(p.action)) {
       return deny('observe_after_steer', '操作前请重新观察当前窗口，不要沿用旧坐标。');
     }
-    if (state?.pageCommit && ['tap', 'swipe', 'key'].includes(p.action)) {
+    if (state?.pageCommit && ['tap', 'swipe', 'key', 'actions'].includes(p.action)) {
       const { verified } = state.pageCommit;
       return deny('duplicate_page', verified
         ? '本轮已自动翻页并核对页码，任务已完成。此次重复操作未执行，请直接回复结果。'
@@ -874,6 +879,7 @@ function createDeviceFast(ctx, io) {
       (p.snapshotId !== undefined || p.anchor_text !== undefined);
     if (guardedWrite && !matched) return deny('stale_call', '当前会话的调用已过期，请重新观察');
     const lease = owner = { sid, action, controller: new AbortController(), sent: false };
+    if (!visual) vision.clear();
     if (action !== 'observe') sampler.cancel();
     const planFeedback = result => {
       if (matched && action === 'launch' && result?.ok && state.observed?.bundle !== p.bundle) {
@@ -889,6 +895,23 @@ function createDeviceFast(ctx, io) {
     try {
       if (response?.destroyed) cancel();
       lease.controller.signal.throwIfAborted();
+      if (visual) {
+        if (!io.captureScreen || !io.focusScreen || !io.sampleScreen) {
+          return deny('screen_unavailable', '视觉工具不可用，请改用 device_observe。');
+        }
+        discard();
+        sampler.clearReference();
+        state.observed = null;
+        const result = await vision.run(port, opts, p, state, lease, blocked);
+        lease.controller.signal.throwIfAborted();
+        lease.status = result.reason || result.code || 'ok';
+        lease.executed = result.executed;
+        if (lease.sent) {
+          state.misses = undefined;
+          state.needsObservation = !result.frameId;
+        }
+        return result;
+      }
       if (p.action === 'observe') {
         if (state?.needsObservation && p.snapshotId) return deny('stale_frame', '插话后需读取新画面，不能翻阅旧快照');
         if (!p.snapshotId) discard();
@@ -939,6 +962,10 @@ function createDeviceFast(ctx, io) {
       planFeedback(result);
       return result;
     } catch {
+      if (visual) {
+        vision.clear(sid);
+        if (lease.sent) state.needsObservation = true;
+      }
       lease.status = lease.controller.signal.aborted ? 'interaction_cancelled' : 'interaction_failed';
       return error(lease.status,
         lease.controller.signal.aborted ? '新指令或取消已中止后续操作' : '实时操作未完成', lease.sent);
@@ -953,6 +980,7 @@ function createDeviceFast(ctx, io) {
           action, status: lease.status, action_sent: lease.sent, reason: lease.interruption,
           local_check: lease.local, address_check: lease.address, auto_slider: lease.autoSlider,
           effort: lease.effort, overlap_ms: overlap, timing_ms: t, reads: lease.reads, sequence: lease.sequence,
+          executed: lease.executed,
         }));
       }
     }

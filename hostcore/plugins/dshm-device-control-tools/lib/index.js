@@ -73,6 +73,12 @@ function postJson(baseUrl, body, token, signal, timeoutMs = 60000) {
         const text = Buffer.concat(chunks).toString('utf8');
         let parsed;
         try { parsed = JSON.parse(text); } catch (e) { parsed = null; }
+        // 视觉动作即使部分失败也可能已发出，保留宿主逐步计数，由视觉工具筛选回执字段。
+        if ((body.action === 'screen' || body.action === 'actions') && parsed &&
+            (parsed.ok !== true || response.statusCode < 200 || response.statusCode >= 300)) {
+          finish(resolvePromise, { ...parsed, ok: false });
+          return;
+        }
         if (response.statusCode < 200 || response.statusCode >= 300 || parsed === null || parsed.ok !== true) {
           if (body.action === 'tap' && parsed?.code === 'stale_target_exhausted' &&
               parsed.action_sent === false && parsed.conclude_turn === true) {
@@ -241,6 +247,146 @@ function formatNodes(result, offset, limit, full = false, sameSummary) {
   return header + repeat + '\n' + body + tail;
 }
 
+// 与 DSH read_image 相同：在写入 tool/result 前提交图片，只把持久附件引用交给模型。
+const imageDimensions = { width: { type: 'integer', required: true }, height: { type: 'integer', required: true } };
+const visionOutput = {
+  schema: {
+    ...output.schema,
+    properties: {
+      ...output.schema.properties,
+      image: {
+        type: 'object', additionalProperties: false,
+        properties: {
+          attachmentId: { type: 'string', required: true }, mediaType: { type: 'string', required: true },
+          bytes: { type: 'integer', required: true }, ...imageDimensions, name: { type: 'string' },
+          originalDimensions: { type: 'object', additionalProperties: false, properties: imageDimensions },
+        },
+      },
+    },
+  },
+  render(args, value) {
+    const content = output.render(args, value);
+    if (value.image) content.push({ type: 'image', attachment: value.image });
+    return content;
+  },
+};
+
+async function visualStore(ctx, exec) {
+  const agent = exec?.agent;
+  const route = agent?.session?.requestHeader?.()?.config;
+  const provider = route?.provider ?? agent?.options?.provider;
+  const model = route?.model ?? agent?.options?.model;
+  const store = ctx.get('attachments');
+  if (!provider || !model || !store) return null;
+  const info = await ctx.get('llm')?.resolveModelInfo(provider, model, exec.signal);
+  return info?.inputModalities?.includes('image') ? store : null;
+}
+
+async function saveScreen(store, image) {
+  const { mediaType, data } = image;
+  const limits = store.imageLimits;
+  const cap = Math.min(limits.maxImageBytes, limits.maxMessageImageBytes);
+  if (!limits.mediaTypes.includes(mediaType) || typeof data !== 'string' || !data.length ||
+      data.length > 4 * Math.ceil(cap / 3)) return null;
+  const bytes = Buffer.from(data, 'base64');
+  if (bytes.length > cap || bytes.toString('base64') !== data) return null;
+  return store.saveImage({ data: bytes, mediaType, name: mediaType === 'image/png' ? 'screen.png' : 'screen.jpg' });
+}
+
+async function visualCall(ctx, action, args, exec) {
+  const store = await visualStore(ctx, exec).catch(() => null);
+  if (!store) return failText(new Error('当前模型或附件服务不支持视觉，未操作。请改用 device_observe。'));
+  let result;
+  try {
+    result = await call(action, args, exec);
+  } catch {
+    return failText(new Error(action === 'actions'
+      ? '未收到动作回执，派发状态未知。重新观察，禁止重放。'
+      : '截图失败，请改用 device_observe。'));
+  }
+  const receipt = { ok: result.ok };
+  const reason = [result.reason, result.code].find(v => typeof v === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(v));
+  if (reason) receipt.reason = reason;
+  if (action === 'actions') {
+    receipt.executed = Number.isSafeInteger(result.executed) ? result.executed : null;
+    receipt.total = args.actions.length;
+    receipt.action_sent = typeof result.action_sent === 'boolean' ? result.action_sent : null;
+    if (reason || receipt.executed !== receipt.total) receipt.note = receipt.action_sent === false
+      ? '未派发动作。请核对失败原因。' : '按实际执行数核对结果，勿重复已派发的动作。';
+  }
+  const { frameId, width, height } = result;
+  let image;
+  if (result.image && frameId && Number.isSafeInteger(width) && width > 0 && Number.isSafeInteger(height) && height > 0) {
+    image = await saveScreen(store, result.image).catch(() => null);
+  }
+  if (!image) {
+    receipt.screen = '无可用截图，请重新 device_screen 或改用 device_observe，勿使用旧坐标。';
+    return { ok: false, text: JSON.stringify(receipt) };
+  }
+  Object.assign(receipt, { frameId, width, height });
+  receipt.coordinates = '左上原点，图片像素';
+  if (image.width !== width || image.height !== height) {
+    receipt.coordinates += ` x × ${width}/${image.width}, y × ${height}/${image.height}.`;
+  }
+  return { ok: result.ok, text: JSON.stringify(receipt), image };
+}
+
+function registerVisionTools(ctx) {
+  const integer = { type: 'integer' };
+  const edge = { ...integer, required: true };
+  ctx.tools.register(defineTool({
+    name: 'device_screen',
+    description: '查看当前窗口。加载中可等 wait_ms 再看。放大时传上张图的 frameId 和 region。',
+    parameters: {
+      frameId: { type: 'string' },
+      wait_ms: { type: 'integer', description: '0–3000' },
+      region: {
+        type: 'object', additionalProperties: false,
+        properties: { left: edge, top: edge, right: edge, bottom: edge },
+      },
+    },
+    output: visionOutput,
+    async execute(args, exec) {
+      const r = args.region;
+      if ((args.frameId !== undefined || r) && (!r || !args.frameId?.trim() ||
+          r.left < 0 || r.top < 0 || r.left >= r.right || r.top >= r.bottom)) {
+        return failText(new Error('放大需同时传 frameId 和有效 region，查看焦点窗口请传空对象'));
+      }
+      return visualCall(ctx, 'screen', args, exec);
+    },
+  }));
+  ctx.tools.register(defineTool({
+    name: 'device_actions',
+    description: '按最新图像素执行 1–6 步，自动回图。仅首步可定位，随后同焦点编辑。回车、换焦点、拖动或滚动须最后执行。敏感操作先确认。',
+    parameters: {
+      frameId: { type: 'string', required: true },
+      actions: {
+        type: 'array', required: true,
+        items: {
+          type: 'object', additionalProperties: false,
+          properties: {
+            action: { type: 'string', required: true, enum: ['click', 'double_click', 'right_click', 'move',
+              'long_press', 'scroll', 'drag', 'key', 'hotkey', 'type'] },
+            x: integer, y: integer, dx: integer, dy: { ...integer, description: '滚动用 dx 或 dy，正数向右或下浏览' },
+            to_x: integer, to_y: integer, duration_ms: integer,
+            key: { type: 'string', enum: ['ENTER', 'TAB', 'BACK', 'ESC', 'HOME', 'BACKSPACE', 'DELETE', 'SPACE',
+              'LEFT', 'RIGHT', 'UP', 'DOWN', 'MOVE_HOME', 'END', 'PAGE_UP', 'PAGE_DOWN'] },
+            keys: { type: 'array', items: { type: 'string' }, description: 'Hotkey, e.g. ["CTRL","A"]' },
+            text: { type: 'string', description: 'Text for type' },
+          },
+        },
+      },
+    },
+    output: visionOutput,
+    async execute(args, exec) {
+      if (!args.frameId.trim() || !args.actions.length || args.actions.length > 6) {
+        return failText(new Error('请传最新 frameId 和 1–6 个动作'));
+      }
+      return visualCall(ctx, 'actions', args, exec);
+    },
+  }));
+}
+
 function apply(ctx) {
   const form = String(process.env.DSHM_DEVICE_FORM || '').trim().toLowerCase();
   const entryModule = String(process.env.DSHM_ENTRY_MODULE || '').trim().toLowerCase();
@@ -256,6 +402,7 @@ function apply(ctx) {
   if (entryModule === 'entry' || (!handheld && !desktopFallback)) {
     return;
   }
+  registerVisionTools(ctx);
 
   // 不缓存布局或复用旧快照。只在同一会话中比较近期摘要，提示模型避免连续空读。
   const summaries = new WeakMap();
@@ -404,9 +551,9 @@ function apply(ctx) {
 
   ctx.tools.register(defineTool({
     name: 'device_key',
-    description: '在当前设备界面发送系统按键：Back（返回）、Home（回桌面）、Power（电源键）。',
+    description: '系统按键，Enter 为回车，Home 为桌面。',
     parameters: {
-      name: { type: 'string', required: true, enum: ['Back', 'Home', 'Power'], description: '按键名' },
+      name: { type: 'string', required: true, enum: ['Back', 'Home', 'Power', 'Enter'], description: '按键名' },
     },
     output,
     async execute(args, exec) {

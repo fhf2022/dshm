@@ -7,7 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../hostcore/app/dshm-device-control.cjs', import.meta.url), 'utf8');
-const require = createRequire(import.meta.url);
+const require = createRequire(new URL('../hostcore/app/dshm-device-control.cjs', import.meta.url));
 const sandbox = {
   module: { exports: {} }, AbortController, Buffer, clearTimeout, setTimeout,
   require(name) {
@@ -18,7 +18,7 @@ const sandbox = {
     return require(name);
   },
 };
-const wire = runInNewContext(source + '\n;({ makeFrame, decodeProtect, encodeHandshake, tlv, sampleScreen })', sandbox);
+const wire = runInNewContext(source + '\n;({ makeFrame, decodeProtect, encodeHandshake, tlv, createDeviceScreen })', sandbox);
 const hdc = sandbox.module.exports;
 const commands = [];
 {
@@ -39,7 +39,8 @@ const commands = [];
       'Focus window: 21', 'DSHM_PID', pid].join('\r\n');
     return { ok: true, output };
   } };
-  const sample = bundle => wire.sampleScreen(5010, { session, bundle }, () => sharp);
+  const screen = wire.createDeviceScreen({ runShell: hdc.runShell, loadSharp: () => sharp });
+  const sample = bundle => screen.sampleScreen(5010, { session, bundle });
   assert.equal((await sample('demo.ui;exit')).ok, false);
   assert.equal(count, 0);
   const result = await sample('demo.ui');
