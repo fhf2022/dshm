@@ -58,7 +58,7 @@ async function hostToken() {
   } catch { return ''; }
 }
 
-function postJson(baseUrl, body, token) {
+function postJson(baseUrl, body, token, signal) {
   return new Promise((resolvePromise, rejectPromise) => {
     let settled = false;
     let request = null;
@@ -79,6 +79,7 @@ function postJson(baseUrl, body, token) {
       port: url.port,
       path: url.pathname,
       method: 'POST',
+      signal,
       headers: {
         'content-type': 'application/json',
         'content-length': payload.length,
@@ -107,9 +108,13 @@ function textOf(value) {
   return typeof value === 'string' ? value : JSON.stringify(value ?? null);
 }
 
-async function callTool(toolName, args) {
+async function callTool(toolName, args, exec) {
   const baseUrl = await hostBaseUrl();
-  const { status, body } = await postJson(baseUrl, { tool: toolName, args: args ?? {} }, await hostToken());
+  // 归属只取 DSH 的执行上下文。宿主还会与 session/event 中的 tool/call 核对。
+  const session = exec?.agent?.session;
+  const origin = { sessionId: session?.id ?? session?.header?.id, callId: exec?.callId };
+  const { status, body } = await postJson(baseUrl, { tool: toolName, args: args ?? {}, origin },
+    await hostToken(), exec?.signal);
   if (status < 200 || status >= 300 || !body || typeof body !== 'object') {
     throw new Error(`电脑控制请求失败：HTTP ${status}`);
   }
@@ -141,7 +146,8 @@ function failText(error) {
       ok: false,
       code: 'internal',
       message: `电脑控制失败：${error instanceof Error ? error.message : String(error)}`,
-      action_sent: false,
+      // 网络断开或取消时无法确认宿主是否已经发出输入。
+      action_sent: null,
     }),
   };
 }
@@ -176,9 +182,9 @@ function apply(ctx) {
       description,
       parameters: parameters ?? {},
       output,
-      async execute(args = {}) {
+      async execute(args = {}, exec) {
         try {
-          return await callTool(toolName, args);
+          return await callTool(toolName, args, exec);
         } catch (error) {
           return failText(error);
         }
@@ -243,9 +249,21 @@ function apply(ctx) {
       height: { type: 'number', required: true, description: '裁剪区域高度（image 像素）' },
       zoom: { type: 'number', description: '放大倍数 1-4，默认 2；输出长边最多 1600' },
     });
+  const FOLLOW_UP = {
+    type: 'object',
+    description: '仅实时伴随。明确要求翻页时填固定标题、预期新状态及翻页按钮，长拖动或等待可只给标题。滚动查找只填 until_text。',
+    additionalProperties: false,
+    properties: {
+      anchor_text: { type: 'string', description: '前后都可见且唯一的固定标题原文' },
+      when_text: { type: 'string', description: '操作后应新出现的独立文字，如 125%' },
+      page_button: { type: 'string', enum: ['下一页', '上一页'] },
+      until_text: { type: 'string', description: '滚动查找的目标原文，命中就停' },
+    },
+  };
   add('computer_wait',
     '事件驱动等待：等当前屏幕出现真实变化并稳定（最长 10000ms），适合加载、弹窗、启动后等待；返回 changed/stable/timed_out/polls/wait_ms。若 unchanged 不要盲目重复等待或重复点击，先重新截图确认。',
     {
+      follow_up: FOLLOW_UP,
       timeout_ms: { type: 'integer', description: '最长等待毫秒 300-10000，默认 3000' },
     });
   const RECT = {
@@ -286,6 +304,7 @@ function apply(ctx) {
     '按最近一次截图的 image 坐标点击/双击/右键。鼠标按钮 left|right|middle，click_count 1-3，可用 modifiers（如 Ctrl+Shift）。危险动作（删除/支付/发送/授权）请先向用户确认。关键操作建议传 verify_change:true。',
     {
       target: TARGET,
+      follow_up: FOLLOW_UP,
       mouse_button: { type: 'string', enum: ['left', 'right', 'middle'], description: '鼠标按钮，默认 left' },
       click_count: { type: 'integer', description: '点击次数 1-3，默认 1' },
       modifiers: { type: 'string', description: '修饰键和弦，如 Ctrl+Shift' },
@@ -297,6 +316,8 @@ function apply(ctx) {
     {
       from_target: TARGET,
       to: TARGET,
+      duration_ms: { type: 'integer', description: '拖动时长，0-5000 毫秒' },
+      follow_up: FOLLOW_UP,
       modifiers: { type: 'string', description: '修饰键和弦，如 Shift' },
       ...VERIFY_OPTIONS,
     });
@@ -306,6 +327,7 @@ function apply(ctx) {
       target: TARGET,
       scroll_direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: '滚动方向' },
       scroll_amount: { type: 'number', description: '页数，默认 1' },
+      follow_up: FOLLOW_UP,
       ...VERIFY_OPTIONS,
     });
   add('computer_type',
@@ -364,6 +386,7 @@ function apply(ctx) {
       scroll_direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: '滚动方向' },
       scroll_amount: { type: 'number', description: '滚动页数' },
       timeout_ms: { type: 'integer', description: 'wait 的最长等待毫秒' },
+      duration_ms: { type: 'integer', description: '拖动时长，0-5000 毫秒' },
       stop_if_changed: { type: 'boolean', description: '该步验证到 changed:true 后停止后续动作' },
       ...VERIFY_OPTIONS,
     },
@@ -372,6 +395,7 @@ function apply(ctx) {
     '一次提交 1-4 个顺序原子动作（click/drag/scroll/type/paste/key/wait），适合连续填表、切页、导航。每步仍走同一门禁与坐标校验，任一步失败立即截断并返回步号；某步 changed:false 时默认停止后续派发。reduce 轮次但不越过验证。',
     {
       actions: { type: 'array', items: ACTION_STEP, description: '顺序执行的原子动作列表（1-4 步，宿主执行时校验）' },
+      follow_up: FOLLOW_UP,
       stop_on_no_change: { type: 'boolean', description: '某步 changed:false 时停止后续动作，默认 true' },
     });
   add('computer_journal',

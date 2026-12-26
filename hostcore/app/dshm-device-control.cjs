@@ -227,52 +227,46 @@ function connectAndAuth(port, options) {
     let closed = false;
     let stage = 'connect';
     let buffer = Buffer.alloc(0);
-    let frameHandler = null;
+    // 认证使用通道 1。每个 shell 命令独占新通道，迟到的回包不能算到下一条命令。
+    let nextChannel = 2;
+    const pending = new Map();
     let socket = null;
     let timer = null;
     const finish = (result) => {
-      if (settled) return;
+      if (closed) return;
       settled = true;
       closed = true;
       if (timer !== null) clearTimeout(timer);
+      for (const request of pending.values()) request.end(result.error || '连接已关闭');
       try { if (socket) socket.destroy(); } catch (e) { /* ignore */ }
       resolve(result);
     };
     const connection = {
-      exec(command, execTimeoutMs) {
+      get closed() { return closed || socket.destroyed; },
+      exec(command, execTimeoutMs, onDispatch) {
         return new Promise((execResolve) => {
-          if (closed || socket === null) { execResolve({ ok: false, error: '会话已关闭' }); return; }
-          const cmdChannel = 2;
-          let output = '';
-          let done = false;
-          const execTimer = setTimeout(() => {
-            if (done) return;
-            done = true;
-            frameHandler = null;
-            execResolve({ ok: false, error: '命令执行超时', output });
-          }, Number.isFinite(execTimeoutMs) ? execTimeoutMs : 30000);
-          frameHandler = (protect, payload) => {
-            if (protect.channelId !== cmdChannel) return;
-            if (protect.commandFlag === 10) {
-              output += payload.toString('utf8');
-            } else if (protect.commandFlag === 2) {
-              if (done) return;
-              done = true;
-              clearTimeout(execTimer);
-              frameHandler = null;
-              execResolve({ ok: true, output });
-            }
+          if (connection.closed) { execResolve({ ok: false, error: '会话已关闭' }); return; }
+          const cmdChannel = nextChannel++;
+          const chunks = [];
+          const end = (error) => {
+            if (!pending.delete(cmdChannel)) return;
+            clearTimeout(execTimer);
+            // UTF-8 字符可能横跨两条 CMD_KERNEL_ECHO_RAW。
+            const output = Buffer.concat(chunks).toString('utf8');
+            execResolve(error ? { ok: false, error, output } : { ok: true, output });
           };
+          const execTimer = setTimeout(() => {
+            end('命令执行超时');
+            connection.close();
+          }, Number.isFinite(execTimeoutMs) ? execTimeoutMs : 30000);
+          pending.set(cmdChannel, { chunks, end });
           const data = Buffer.isBuffer(command) ? command : Buffer.from(String(command), 'utf8');
           socket.write(makeFrame(cmdChannel, 1001, data));
+          onDispatch?.();
         });
       },
       close() {
-        if (closed) { try { if (socket) socket.destroy(); } catch (e) { /* ignore */ } return; }
-        closed = true;
-        settled = true;
-        if (timer !== null) clearTimeout(timer);
-        try { if (socket) socket.destroy(); } catch (e) { /* ignore */ }
+        finish({ ok: false, error: '会话已关闭' });
       },
     };
 
@@ -291,6 +285,12 @@ function connectAndAuth(port, options) {
     timer = setTimeout(() => {
       finish({ ok: false, stage, error: '认证超时：请确认已在手机上允许调试' });
     }, timeoutMs);
+    if (opts.signal) {
+      const abort = () => connection.close();
+      opts.signal.addEventListener('abort', abort, { once: true });
+      socket.once('close', () => opts.signal.removeEventListener('abort', abort));
+      if (opts.signal.aborted) abort();
+    }
 
     const sendHandshake = (authType, payload) => {
       const handshake = encodeHandshake({
@@ -319,7 +319,16 @@ function connectAndAuth(port, options) {
         const payload = buffer.subarray(FRAME_HEADER_SIZE + headSize, total);
         buffer = buffer.subarray(total);
         if (authed) {
-          if (frameHandler) frameHandler(protect, payload);
+          const request = pending.get(protect.channelId);
+          if (protect.commandFlag === 10) request?.chunks.push(payload);
+          if (protect.commandFlag === 9 && payload[0] === 0) request?.end('HDC 命令失败');
+          if (protect.commandFlag === 2) {
+            // 与 hdc server 一致，确认关闭本通道，让连接可以继续服务其他命令。
+            if (payload[0] > 0 && !connection.closed) {
+              socket.write(makeFrame(protect.channelId, 2, Buffer.from([payload[0] - 1])));
+            }
+            request?.end();
+          }
           continue;
         }
         // 认证阶段只看握手命令；通道关闭/状态帧一律忽略。
@@ -363,8 +372,7 @@ function connectAndAuth(port, options) {
       finish({ ok: false, stage, error: `连接失败：${error.code || error.message}` });
     });
     socket.on('close', () => {
-      if (authed) { closed = true; return; }
-      finish({ ok: false, stage, error: '连接被对端关闭（未完成认证）' });
+      finish({ ok: false, stage, error: authed ? '命令执行时连接断开' : '连接被对端关闭（未完成认证）' });
     });
   });
 }
@@ -379,16 +387,80 @@ async function authenticate(port, options) {
   return result;
 }
 
-/** 认证并执行一条 shell 命令（每次独立短连接）。 */
+/**
+ * 只在同一轮实时交互内显式共享认证。主机、端口和密钥目录首次使用后固定。
+ * 断开或超时会结束此连接上所有尚未完成的命令，不能重发可能已生效的输入。
+ */
+function createHdcSession({ idleMs = 3000 } = {}) {
+  const ttl = Number.isFinite(idleMs) ? Math.min(10000, Math.max(1, idleMs)) : 3000;
+  let endpoint;
+  let connected;
+  let opening;
+  let active = 0;
+  let timer;
+  const lifetime = new AbortController();
+  return {
+    close() {
+      clearTimeout(timer);
+      lifetime.abort();
+      connected = null;
+    },
+    async exec(port, command, opts) {
+      const identity = JSON.stringify([opts.host || '127.0.0.1', port, opts.keyDir]);
+      if (lifetime.signal.aborted || opts.signal?.aborted) return { ok: false, error: '会话已取消' };
+      if (!endpoint) endpoint = identity;
+      if (identity !== endpoint) return { ok: false, error: 'HDC 连接目标已变化，请重新授权' };
+      clearTimeout(timer);
+      active++;
+      try {
+        if (!connected || connected.closed) {
+          if (!opening) {
+            opening = connectAndAuth(port, { ...opts, signal: lifetime.signal })
+              .finally(() => { opening = null; });
+          }
+          const result = await opening;
+          if (!result.ok) return result;
+          connected = result.connection;
+        }
+        if (lifetime.signal.aborted || opts.signal?.aborted) return { ok: false, error: '会话已取消' };
+        return await connected.exec(command, opts.commandTimeoutMs, opts.onDispatch);
+      } finally {
+        active--;
+        if (!active && connected && !lifetime.signal.aborted) {
+          timer = setTimeout(() => {
+            connected.close();
+            connected = null;
+          }, ttl);
+          timer.unref?.();
+        }
+      }
+    },
+  };
+}
+
+/** 默认仍用独立短连接。快速执行可传入本轮专用的 session。 */
 async function runShell(port, command, options) {
   const opts = options || {};
-  const result = await connectAndAuth(port, opts);
-  if (!result.ok) return result;
-  try {
-    return await result.connection.exec(command, opts.commandTimeoutMs);
-  } finally {
-    result.connection.close();
+  let reply;
+  if (opts.session) {
+    reply = await opts.session.exec(port, command, opts);
+  } else {
+    const result = await connectAndAuth(port, opts);
+    if (!result.ok) return result;
+    try {
+      reply = await result.connection.exec(command, opts.commandTimeoutMs);
+    } finally {
+      result.connection.close();
+    }
   }
+  // 通道关闭只表示收完响应。uitest 也会用普通输出报告注入失败。
+  if (reply.ok && /^uitest\s+uiInput\s/.test(command)) {
+    const status = reply.output.replace(/\0+$/, '').trim().replace(/^no error[.!]?\s*$/gim, '');
+    if (/\berror(?:code)?\b|\bfail(?:ed|ure)?\b|invalid\s|permission denied|not found|usage:|失败|错误/i.test(status)) {
+      return { ok: false, error: 'uitest 输入未成功，请重新观察界面' };
+    }
+  }
+  return reply;
 }
 
 const observations = new Map();
@@ -415,10 +487,33 @@ function findLayoutAttribute(node, key) {
   return '';
 }
 
-function flattenLayout(node, out) {
+// dumpLayout 可能在窗口 root 外额外包装一层容器。只接受唯一聚焦的窗口。
+function activeLayoutWindow(tree, bundle) {
+  const roots = tree?.attributes?.type === 'root' ? [tree] :
+    (Array.isArray(tree?.children) ? tree.children : []);
+  const focused = roots.filter(node => {
+    const a = node?.attributes;
+    return a?.type === 'root' && a.focused === 'true' && (!bundle || a.bundleName === bundle);
+  });
+  if (focused.length !== 1) return null;
+  const root = focused[0];
+  const a = root.attributes;
+  const rect = parseBounds(a.bounds);
+  if (typeof a.bundleName !== 'string' || !a.bundleName || !/^\d+$/.test(String(a.hostWindowId)) ||
+      !rect || rect.x1 >= rect.x2 || rect.y1 >= rect.y2) return null;
+  return { root, bundle: a.bundleName, id: String(a.hostWindowId), focused: true, bounds: a.bounds };
+}
+
+function flattenLayout(node, out, selected, includeIds, webRootId) {
   if (node === null || typeof node !== 'object') return out;
   const attributes = node.attributes && typeof node.attributes === 'object' ? node.attributes : {};
+  if (selected && node !== selected.root &&
+      (attributes.type === 'root' || (attributes.bundleName && attributes.bundleName !== selected.bundle) ||
+        (attributes.hostWindowId && String(attributes.hostWindowId) !== selected.id))) return out;
   const text = typeof attributes.text === 'string' ? attributes.text : '';
+  if (includeIds && selected?.bundle === 'com.huawei.hmos.browser' && attributes.type === 'rootWebArea') {
+    webRootId = attributes.accessibilityId;
+  }
   const label = [attributes.accessibilityText, attributes.description, attributes.contentDescription, attributes['content-desc']]
     .find((value) => typeof value === 'string' && value.length > 0) || '';
   if (text.length > 0 || attributes.type || attributes.accessibilityId || label) {
@@ -427,47 +522,192 @@ function flattenLayout(node, out) {
       label,
       type: typeof attributes.type === 'string' ? attributes.type : '',
       id: typeof attributes.accessibilityId === 'string' ? attributes.accessibilityId : '',
+      ...(webRootId ? { webRootId, webState: [attributes.enabled, attributes.checked, attributes.selected,
+        attributes.focused, attributes.visible, attributes.hint] } : {}),
+      ...(includeIds && typeof attributes.id === 'string' && attributes.id ? { componentId: attributes.id } : {}),
+      ...(includeIds && !webRootId && /^(TextInput|TextField|Search)$/.test(attributes.type)
+        ? { focused: attributes.focused } : {}),
+      ...(includeIds ? { enabled: attributes.enabled, visible: attributes.visible, selected: attributes.selected } : {}),
       bounds: typeof attributes.bounds === 'string' ? attributes.bounds : '',
       clickable: String(attributes.clickable).toLowerCase() === 'true',
     });
   }
   const children = Array.isArray(node.children) ? node.children : [];
-  for (const child of children) flattenLayout(child, out);
+  for (const child of children) flattenLayout(child, out, selected, includeIds, webRootId);
   return out;
 }
 
 /** 读取当前界面布局树（可见节点）。 */
+function validBundleFilter(filter) {
+  return filter === undefined || (typeof filter === 'string' && filter.length <= 128 &&
+    /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*$/.test(filter));
+}
+
 async function observe(port, options) {
   const opts = options || {};
+  const filter = opts.bundle;
+  const includeWindow = opts.includeWindow === true;
+  if (!validBundleFilter(filter)) {
+    return { ok: false, error: '布局 bundleName 非法' };
+  }
+  const host = opts.host || '127.0.0.1';
   const now = Date.now();
   for (const [id, entry] of observations) {
     if (now - entry.capturedAt > 30000) observations.delete(id);
   }
   if (opts.snapshotId) {
     const entry = observations.get(opts.snapshotId);
-    if (!entry || entry.port !== port) return { ok: false, error: '界面快照已过期，请重新读取第一页' };
+    if (!entry || entry.port !== port || entry.host !== host || entry.filter !== filter ||
+        entry.includeWindow !== includeWindow) {
+      return { ok: false, error: '界面快照已过期，请重新读取第一页' };
+    }
     return entry.result;
   }
   const snapshotId = crypto.randomBytes(16).toString('hex');
   const layoutPath = `/data/local/tmp/dshm_layout_${snapshotId}.json`;
+  const scope = filter ? ` -b ${filter}` : '';
   const cat = await runShell(port,
-    `uitest dumpLayout -p ${layoutPath} > /dev/null && toybox cat ${layoutPath}; toybox rm -f ${layoutPath}`, opts);
+    `uitest dumpLayout${scope} -p ${layoutPath} > /dev/null && toybox cat ${layoutPath}; toybox rm -f ${layoutPath}`, opts);
   if (!cat.ok) return cat;
   let root;
   try { root = JSON.parse(cat.output); } catch (e) { return { ok: false, error: '布局 JSON 解析失败' }; }
-  const nodes = flattenLayout(root, []).filter((node) => node.text.length > 0 || node.clickable || node.id.length > 0 || node.label.length > 0 || node.type.length > 0);
+  const selected = filter || includeWindow ? activeLayoutWindow(root, filter) : null;
+  if (filter && !selected) return { ok: false, error: '未找到指定应用唯一的前台窗口' };
+  const layout = selected?.root || root;
+  const nodes = flattenLayout(layout, [], selected, includeWindow).filter((node) => node.text.length > 0 || node.clickable || node.id.length > 0 || node.label.length > 0 || node.type.length > 0);
   const capturedAt = Date.now();
-  const bundle = findLayoutAttribute(root, 'bundleName');
-  const page = findLayoutAttribute(root, 'pagePath');
+  const bundle = selected?.bundle || findLayoutAttribute(layout, 'bundleName');
+  const page = findLayoutAttribute(layout, 'pagePath');
   /* 无障碍“单击聚焦、双击执行”模式：界面会带「单指双击即可执行」提示。
      这种模式下 uitest click 只聚焦不激活，必须改用 doubleClick。 */
   const doubleTapHint = /单指双击即可执行|双击即可执行|双击激活|double[ -]?tap/i;
   const accessibilityDoubleTap = nodes.some((node) =>
     doubleTapHint.test(node.text) || doubleTapHint.test(node.label) || doubleTapHint.test(node.id));
   const result = { ok: true, bundle, page, nodes, snapshotId, capturedAt, accessibilityDoubleTap };
-  if (observations.size >= 8) observations.delete(observations.keys().next().value);
-  observations.set(snapshotId, { port, capturedAt, result });
+  if (includeWindow) {
+    result.window = selected ? { bundle: selected.bundle, id: selected.id, focused: true, bounds: selected.bounds } : null;
+  }
+  if (!opts.transient && !opts.signal?.aborted) rememberFrame(port, opts, result);
   return result;
+}
+
+// 预读、校验的中间帧不挤掉模型仍在翻页的快照。只有实际交回的完整帧才可分页。
+function rememberFrame(port, opts, result) {
+  if (observations.size >= 8) observations.delete(observations.keys().next().value);
+  observations.set(result.snapshotId, { port, host: opts.host || '127.0.0.1', filter: opts.bundle,
+    includeWindow: opts.includeWindow === true, capturedAt: result.capturedAt, result });
+}
+
+// 仅供动作后变化检测。截图尺寸与物理屏幕尺寸不同，按同一轮回执中的显示器映射窗口。
+const SAMPLE_WIDTH = 300, SAMPLE_HEIGHT = 200;
+function screenRegion(header, windows, bundlePid) {
+  const display = /^process: display (\d+), file type: jpeg, width: (\d+), height: (\d+)\s*$/m.exec(header);
+  const focus = [...windows.matchAll(/^Focus window:[ \t]*(\d+)[ \t]*\r?$/gm)];
+  if (!display || focus.length !== 1) return null;
+  const id = focus[0][1], w = Number(display[2]), h = Number(display[3]);
+  if (!(w > 0 && h > 0 && w <= 32768 && h <= 32768)) return null;
+  const balls = [];
+  let rect;
+  // WindowName DisplayId Pid WinId Type Mode Flag ZOrd Orientation [x y w h] [offset] [scale pivot]
+  for (const line of windows.split('\n')) {
+    const row = /^\s*(.+?)\s+(\d+)\s+(\d+)\s+(\d+)\s+\d+\s+\d+\s+\S+\s+-?\d+\s+-?\d+\s+\[\s*(-?\d+)\s+(-?\d+)\s+(\d+)\s+(\d+)\s*\](.*)$/.exec(line.trimEnd());
+    if (!row || row[2] !== display[1] || (row[4] !== id && row[1] !== 'DshFloatingBall')) continue;
+    const [x, y, width, height] = row.slice(5, 9).map(Number);
+    if (!width || !height) continue;
+    const box = { left: x, top: y, right: x + width, bottom: y + height };
+    if (row[1] === 'DshFloatingBall') { balls.push(box); continue; }
+    // 变换中的窗口无法靠原始矩形可靠定位，交回布局读取。
+    if (bundlePid !== undefined && row[3] !== bundlePid) return null;
+    if (rect || !/^\s*\[\s*0\s+0\s*\]\s*\[\s*1(?:\.0+)?\s+1(?:\.0+)?\s+/.test(row[9])) return null;
+    rect = box;
+  }
+  if (!rect) return null;
+  const geometry = [display[1], w, h, rect.left, rect.top, rect.right, rect.bottom].join(',');
+  return { id, w, h, rect, balls, geometry };
+}
+
+function screenSamples(gray, region) {
+  const { id, w, h, rect, balls, geometry } = region;
+  const sx = w / SAMPLE_WIDTH, sy = h / SAMPLE_HEIGHT;
+  const samples = new Uint8Array(SAMPLE_WIDTH * SAMPLE_HEIGHT);
+  const left = Math.max(3, Math.ceil(rect.left / sx) + 1);
+  const top = Math.max(7, Math.ceil(rect.top / sy) + 1);
+  const right = Math.min(SAMPLE_WIDTH - 3, Math.floor(rect.right / sx) - 1);
+  const bottom = Math.min(SAMPLE_HEIGHT - 7, Math.floor(rect.bottom / sy) - 1);
+  let valid = 0;
+  // 0 表示遮罩，真实黑色映射为 1。比较相邻两帧时只使用两帧都有效的位置。
+  for (let y = top; y < bottom; y++) {
+    const row = y * SAMPLE_WIDTH;
+    for (let i = row + left; i < row + right; i++) {
+      samples[i] = gray[i] || 1;
+      valid++;
+    }
+  }
+  for (const ball of balls) {
+    const x1 = Math.max(left, Math.floor(ball.left / sx) - 2);
+    const x2 = Math.min(right, Math.ceil(ball.right / sx) + 2);
+    const y1 = Math.max(top, Math.floor(ball.top / sy) - 2);
+    const y2 = Math.min(bottom, Math.ceil(ball.bottom / sy) + 2);
+    for (let y = y1; y < y2; y++) {
+      const row = y * SAMPLE_WIDTH;
+      for (let i = row + x1; i < row + x2; i++) {
+        if (samples[i]) valid--;
+        samples[i] = 0;
+      }
+    }
+  }
+  if (valid < 64) return { ok: false, code: 'screen_region' };
+  return { ok: true, window: id, geometry, masked: true, samples };
+}
+
+async function sampleScreen(port, opts, loadSharp) {
+  try {
+    opts.signal?.throwIfAborted();
+    if (!validBundleFilter(opts.bundle)) return { ok: false, code: 'screen_scope' };
+    const sharp = loadSharp();
+    if (typeof sharp !== 'function' || sharp.dshmSharpLoadError) return { ok: false, code: 'screen_decoder' };
+    const file = '/data/local/tmp/dshm_screen_' + crypto.randomBytes(16).toString('hex') + '.jpeg';
+    // 从窗口表核对请求包名对应的唯一进程。子进程、多实例或不确定时回退真实布局。
+    const scope = opts.bundle ? " && echo DSHM_PID && toybox pidof '" + opts.bundle + "'" : '';
+    // HDC 只返回 UTF-8 文本。退出或中断时只清理本次的随机文件。
+    const cmd = "umask 077; trap 'toybox rm -f " + file + "' EXIT; trap 'exit 1' HUP INT TERM; " +
+      'snapshot_display -w 300 -h 200 -f ' + file + ' && test -s ' + file +
+      ' && test "$(toybox wc -c < ' + file + ')" -le 131072' +
+      ' && echo DSHM_SAMPLE && toybox base64 ' + file + ' && toybox rm -f ' + file +
+      " && echo && echo DSHM_WINDOWS && hidumper -s WindowManagerService -a '-a'" + scope;
+    const reply = await runShell(port, cmd, { ...opts, onDispatch: undefined });
+    opts.signal?.throwIfAborted();
+    if (!reply.ok) return { ok: false, code: 'screen_capture' };
+    const parts = reply.output.split(/^DSHM_(?:SAMPLE|WINDOWS|PID)\r?$/m);
+    if (parts.length !== (scope ? 4 : 3)) return { ok: false, code: 'screen_capture' };
+    const region = screenRegion(parts[0], parts[2], parts[3]?.trim());
+    if (!region) return { ok: false, code: 'screen_window' };
+    const encoded = parts[1].replace(/\s/g, '');
+    if (!encoded.length || encoded.length > 174764 || encoded.length % 4 ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return { ok: false, code: 'screen_image' };
+    const image = Buffer.from(encoded, 'base64');
+    if (image[0] !== 0xff || image[1] !== 0xd8 || image.at(-2) !== 0xff || image.at(-1) !== 0xd9) {
+      return { ok: false, code: 'screen_image' };
+    }
+    const { data, info } = await sharp(image, { limitInputPixels: SAMPLE_WIDTH * SAMPLE_HEIGHT })
+      .greyscale().raw().toBuffer({ resolveWithObject: true });
+    opts.signal?.throwIfAborted();
+    if (info.width !== SAMPLE_WIDTH || info.height !== SAMPLE_HEIGHT || info.channels !== 1 ||
+        data.length !== SAMPLE_WIDTH * SAMPLE_HEIGHT) return { ok: false, code: 'screen_size' };
+    return screenSamples(data, region);
+  } catch {
+    return { ok: false, code: opts.signal?.aborted ? 'screen_cancelled' : 'screen_unavailable' };
+  }
+}
+
+// 仅在宿主核对过布局和窗口后使用。未知回执不能降级重试，避免重复输入。
+async function quickTouch(port, command, receipt, opts) {
+  const reply = await runShell(port, command, { ...opts, commandTimeoutMs: 2500 });
+  if (!reply.ok) return reply;
+  if (!reply.output.includes(receipt) || /error|failed|denied|invalid|usage:|失败|错误/i.test(reply.output)) {
+    return { ok: false, error: '快速触摸回执异常，请重新观察，不要重复操作', action_sent: true };
+  }
+  return { ok: true, output: '' };
 }
 
 /** 点击：优先按坐标；否则按文本模糊匹配可点击节点的中心。 */
@@ -511,10 +751,14 @@ async function tap(port, target, options) {
     y = bounds.cy;
     hitText = hit.text;
   }
+  const obstacle = opts.blocked?.(x, y);
+  if (obstacle) return obstacle;
   const useDouble = explicitDouble === true
     || (explicitDouble === undefined && observation !== null && observation.accessibilityDoubleTap === true);
   const verb = useDouble ? 'doubleClick' : 'click';
-  const result = await runShell(port, `uitest uiInput ${verb} ${x} ${y}`, opts);
+  const result = opts.fastInput && !useDouble
+    ? await quickTouch(port, `uinput -T -c ${x} ${y} 55`, `click coordinate: (${x}, ${y})`, opts)
+    : await runShell(port, `uitest uiInput ${verb} ${x} ${y}`, opts);
   return {
     ...result,
     ...(hitText.length > 0 ? { hit: hitText } : {}),
@@ -545,6 +789,12 @@ async function swipe(port, params, options) {
     else if (direction === 'right') { x1 = cx - dx; y1 = cy; x2 = cx + dx; y2 = cy; }
     else return { ok: false, error: 'direction 必须是 up/down/left/right' };
   }
+  const obstacle = opts.blocked?.(x1, y1) || opts.blocked?.(x2, y2);
+  if (obstacle) return obstacle;
+  if (opts.fastInput) {
+    return quickTouch(port, `uinput -T -m ${x1} ${y1} ${x2} ${y2} 250`,
+      `startX:${x1}, startY:${y1}, endX:${x2}, endY:${y2}`, opts);
+  }
   return runShell(port, `uitest uiInput swipe ${x1} ${y1} ${x2} ${y2}`, opts);
 }
 
@@ -563,6 +813,25 @@ async function inputText(port, text, options) {
   return runShell(port, `uitest uiInput text '${value}'`, options || {});
 }
 
+// bm 可能把主入口写成包名限定的名称，而 aa 需要 abilityInfos 中的实际名称。
+// 只取目标包入口模块中唯一、可见的主入口，不从其他模块猜测。
+function declaredLauncher(output, bundleName, systemOnly = false) {
+  let info;
+  try {
+    const text = String(output).replace(/\0+$/, '').trim();
+    info = JSON.parse(text.slice(text.indexOf('{')));
+  } catch { return null; }
+  if (info?.name !== bundleName || !info.entryModuleName || !Array.isArray(info.hapModuleInfos)) return null;
+  if (systemOnly && (info.applicationInfo?.isSystemApp !== true || info.isPreInstallApp !== true)) return null;
+  const entries = info.hapModuleInfos.filter(m => m?.moduleName === info.entryModuleName);
+  if (entries.length !== 1 || !Array.isArray(entries[0].abilityInfos)) return null;
+  const entry = entries[0];
+  const main = entry.mainElementName || entry.mainAbility;
+  const matches = entry.abilityInfos.filter(a => a?.visible === true && typeof a.name === 'string'
+    && /^[A-Za-z][A-Za-z0-9_.]*$/.test(a.name) && (main === a.name || main === bundleName + '.' + a.name));
+  return matches.length === 1 ? matches[0].name : null;
+}
+
 /** 拉起应用。 */
 async function launch(port, bundleName, abilityName, options) {
   if (!/^[A-Za-z][A-Za-z0-9_.]*$/.test(String(bundleName || ''))) return { ok: false, error: 'bundleName 非法' };
@@ -570,15 +839,35 @@ async function launch(port, bundleName, abilityName, options) {
     return { ok: false, error: 'abilityName 非法' };
   }
   const opts = options || {};
-  const run = (ability) => runShell(port, `aa start -b ${bundleName}${ability ? ` -a ${ability}` : ''}`, opts);
-  const failed = (result) => !result.ok || /Failed to start ability|Failed to find a matching application|error code:|^error:/im.test(String(result.output || ''));
+  const run = async (ability) => {
+    if (opts.signal?.aborted) return { ok: false, error: '启动已取消' };
+    const result = await runShell(port, `aa start -b ${bundleName}${ability ? ` -a ${ability}` : ''}`, opts);
+    if (result.ok && /Failed to start ability|Failed to find a matching application|error code:|^error:/im.test(result.output)) {
+      return { ok: false, error: String(result.output).trim() };
+    }
+    return result;
+  };
   if (abilityName) return run(abilityName);
+  const metadata = await runShell(port, `bm dump -n ${bundleName}`, opts);
+  const declared = metadata.ok && declaredLauncher(metadata.output, bundleName);
+  if (declared) return run(declared);
+  // 模型偶尔使用其他系统的包名。只提示已核实的预装系统应用，不擅自改换目标。
+  const alias = /^com\.(?:ohos|huawei|android)\.([a-z][a-z0-9_]*)$/.exec(bundleName);
+  if (alias && metadata.ok && /failed to get information/i.test(metadata.output) && !opts.signal?.aborted) {
+    const candidate = 'com.huawei.hmos.' + alias[1];
+    const check = await runShell(port, `bm dump -n ${candidate}`, opts);
+    if (check.ok && declaredLauncher(check.output, candidate, true)) {
+      return { ok: false, error: `未查到 ${bundleName}，尚未启动。已安装的同名系统应用候选为 ${candidate}，请根据用户要求核对目标和重试限制。` };
+    }
+  }
+  // 仅在系统明确表示没有匹配入口时回退。断连、超时或权限失败都不重放启动。
+  const noMatch = (r) => !r.ok && /10103101|Failed to find a matching application|ability (?:does not exist|not found)/i.test(r.error);
   const implicit = await run('');
-  if (!failed(implicit)) return implicit;
+  if (!noMatch(implicit)) return implicit;
   /* 多数鸿蒙应用没有隐式 launcher 入口；按常见入口名显式回退。 */
   for (const fallback of ['EntryAbility', 'MainAbility']) {
     const result = await run(fallback);
-    if (!failed(result)) return result;
+    if (!noMatch(result)) return result;
   }
   return implicit;
 }
@@ -954,6 +1243,13 @@ function registerDeviceControl(ctx, options) {
       diag('设备操控：ctx.webServer 不可用，跳过注册');
       return null;
     }
+    const fast = require('./dshm-device-fast.cjs').createDeviceFast(ctx, {
+      observe, rememberFrame, swipe, tap, runShell, createHdcSession, diag,
+      ...(typeof opts.loadSharp === 'function' && {
+        sampleScreen: (port, options) => sampleScreen(port, options, opts.loadSharp),
+      }),
+      refreshFrame: require('./dshm-device-inspector.cjs').refreshFrame,
+    });
     ctx.webServer.register({
       kind: 'exact', path: '/dshm-device-control/state', auth: 'required',
       handler: async (request, response) => {
@@ -1026,6 +1322,7 @@ function registerDeviceControl(ctx, options) {
           diag(`设备操控：开始 HDC 授权认证 127.0.0.1:${port}`);
           const result = await authenticate(port, { keyDir, timeoutMs: DEFAULT_TIMEOUT_MS });
           if (result.ok) {
+            fast.close();
             rememberPort(port);
             authenticatedPort = port;
             settings.draftPort = port;
@@ -1124,7 +1421,9 @@ function registerDeviceControl(ctx, options) {
           /* 只记命令前缀与长度，避免 uitest uiInput text 的输入内容（密码等）明文落盘 */
           const commandPrefix = command.split(/\s+/).slice(0, 2).join(' ');
           diag(`设备操控：执行 ${commandPrefix.slice(0, 40)} len=${command.length}`);
-          const result = await runShell(port, command, { keyDir, timeoutMs: DEFAULT_TIMEOUT_MS, commandTimeoutMs: 30000 });
+          const result = await fast.run(port, { action: 'exec' },
+            { keyDir, timeoutMs: DEFAULT_TIMEOUT_MS, commandTimeoutMs: 30000 },
+            response, options => runShell(port, command, options));
           sendJson(response, result.ok ? 200 : 502, result);
         } catch (error) {
           sendJson(response, 500, { ok: false, error: String(error && error.message ? error.message : error) });
@@ -1163,29 +1462,16 @@ function registerDeviceControl(ctx, options) {
           const port = authenticatedPort > 0 ? authenticatedPort : savedPort();
           if (port === 0) { sendJson(response, 400, { ok: false, error: '请先在“操控设备”完成端口确认或授权连接' }); return; }
           const options = { keyDir, timeoutMs: DEFAULT_TIMEOUT_MS, commandTimeoutMs: 30000 };
-          let result;
-          switch (parsed.action) {
-            case 'observe':
-              result = await observe(port, { ...options, snapshotId: typeof parsed.snapshotId === 'string' ? parsed.snapshotId : '' });
-              break;
-            case 'tap':
-              result = await tap(port, parsed, options);
-              break;
-            case 'swipe':
-              result = await swipe(port, parsed, options);
-              break;
-            case 'key':
-              result = await key(port, parsed.name, options);
-              break;
-            case 'input':
-              result = await inputText(port, parsed.text, options);
-              break;
-            case 'launch':
-              result = await launch(port, parsed.bundle, parsed.ability, options);
-              break;
-            default:
-              result = { ok: false, error: 'unknown action' };
-          }
+          const result = await fast.run(port, parsed, options, response, original => {
+            switch (parsed.action) {
+              case 'tap': return tap(port, parsed, original);
+              case 'swipe': return swipe(port, parsed, original);
+              case 'key': return key(port, parsed.name, original);
+              case 'input': return inputText(port, parsed.text, original);
+              case 'launch': return launch(port, parsed.bundle, parsed.ability, original);
+              default: return { ok: false, error: 'unknown action' };
+            }
+          });
           if (result.ok) rememberPort(port);
           sendJson(response, result.ok ? 200 : 502, result);
         } catch (error) {
@@ -1207,7 +1493,7 @@ function registerDeviceControl(ctx, options) {
         if (revision === authEpoch && settings.autoReconnect && result.ok) authenticatedPort = port;
       }).catch(() => {}).finally(() => { reconnecting = false; });
     }
-    return { keyDir };
+    return { keyDir, close: fast.close, holdSpeech: fast.holdSpeech, takeBallMove: fast.takeBallMove };
   } catch (error) {
     diag('设备操控：注册失败 ' + String(error && error.message ? error.message : error));
     return null;
@@ -1215,7 +1501,7 @@ function registerDeviceControl(ctx, options) {
 }
 
 module.exports = {
-  registerDeviceControl, authenticate, runShell,
+  registerDeviceControl, authenticate, runShell, createHdcSession,
   observe, tap, swipe, key, inputText, launch,
   /* 供门禁/宿主自检直接调用（2026-12-07 无线调试端口发现）。 */
   discoverDebugPort, probeHdcPort, scanAndIdentifyHdc,

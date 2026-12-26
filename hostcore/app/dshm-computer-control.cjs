@@ -16,6 +16,7 @@
  * 约束：不提供任意 shell；不记录输入原文、截图内容或 token；冷启动不拉起 :cua、不弹授权框。
  */
 const crypto = require('node:crypto');
+const { followPlan, accepts, pageNumber, sameTarget, sampleDelay } = require('./dshm-interaction.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -35,8 +36,6 @@ const MAX_OPS_PER_COMMAND = 500;
 const MAX_TEXT_LENGTH = 5000;
 const WHEEL_NOTCHES_PER_PAGE = 3;
 const IDLE_SHUTDOWN_MS = 120 * 1000;
-const VERIFY_INTERVAL_MS = 80;
-const VERIFY_INTERVAL_MAX_MS = 300;
 const VERIFY_STABLE_MS = 300;
 const VERIFY_TIMEOUT_DEFAULT_MS = 2000;
 const VERIFY_TIMEOUT_MIN_MS = 300;
@@ -930,12 +929,48 @@ function registerComputerControl(ctx, options) {
     lastNotice: '',
     lastError: '',
     shot: null, // { width, height, display_width, display_height }
+    frame: null,
     lastShotPath: '',
     lastApp: null,
   };
   const progressGuard = createCuaProgressGuard(opts.progressGuard || {});
   const actionGuard = createCuaActionGuard(opts.actionGuard || {});
   const memoryStore = createControlMemoryStore(path.join(home, 'computer-control-memory.json'));
+
+  const interaction = opts.interaction;
+  let owner = null;
+  let stopping = null;
+  let cleanupRequired = false;
+  let predictionCache = null;
+
+  function interrupt(reason) {
+    predictionCache = null;
+    state.frame = null;
+    if (!owner || owner.cancelled) return;
+    owner.cancelled = reason;
+    owner.predictor?.abort();
+    // :cua 单线程消费 cmd 队列，向同一队列发送 reset 不能打断正在执行的拖动。
+    if (owner.pending) {
+      try { writeJsonAtomic(owner.pending, { cancel: true }); }
+      catch { cleanupRequired = true; }
+    }
+  }
+
+  function checkOwner() {
+    if (!owner) return;
+    if (owner.cancelled || owner.revision !== interaction?.revision) {
+      throw fail('interaction_cancelled', '操作已中断，先重新观察画面，禁止重放旧步骤', owner.sent);
+    }
+    const blocked = opts.companionGate?.(owner.name, owner.args);
+    if (blocked) throw fail(blocked.code, blocked.message, owner.sent);
+  }
+
+  interaction?.bind({
+    interrupt,
+    frame: () => state.frame?.id,
+    launch: (name, speech) => executeWithAudit('computer_get_state',
+      { app_ref: { name }, skip_window_layout: true }, null, speech),
+  });
 
   function bridgeExists() {
     try {
@@ -986,16 +1021,17 @@ function registerComputerControl(ctx, options) {
     fs.writeFileSync(tmp, `${JSON.stringify({ requestedAt: Date.now(), ...(kind ? { permission: kind } : {}) })}\n`, 'utf8');
     fs.renameSync(tmp, target);
   }
-  async function waitForToken(timeoutMs) {
+  async function waitForToken(timeoutMs, verifyDeadline = Infinity) {
     let token = readToken();
     if (token.length > 0) return token;
     if (supported) {
       try { writeStartRequest(); } catch (error) { diag('电脑控制：写 start.request 失败 ' + String(error?.message ?? error)); }
     }
-    const deadline = Date.now() + timeoutMs;
+    const deadline = Math.min(Date.now() + timeoutMs, verifyDeadline);
     let retried = false;
     while (Date.now() < deadline) {
-      await sleep(50);
+      checkOwner();
+      await sleep(Math.min(50, verifyDeadline - Date.now()));
       token = readToken();
       if (token.length > 0) return token;
       if (!retried && Date.now() > deadline - timeoutMs + 1500 && supported) {
@@ -1006,29 +1042,58 @@ function registerComputerControl(ctx, options) {
     throw fail('helper_unavailable',
       '电脑控制执行端（:cua）未启动：请确认应用在前台且已授予「辅助操作」「截屏」权限；可重启应用后重试');
   }
-  async function callBridge(type, args, timeoutMs) {
-    const token = await waitForToken(Math.min(timeoutMs, loadSettings().timeouts.bridgeMs));
+  async function callBridge(type, args, timeoutMs, cleanup = false, verifyDeadline = Infinity) {
+    const input = !cleanup && (type === 'exec' || type === 'launch');
+    if (!cleanup) checkOwner();
+    const token = await waitForToken(Math.min(timeoutMs, loadSettings().timeouts.bridgeMs), verifyDeadline);
     const id = `${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
     const cmdPath = path.join(bridgeDir, `${CMD_PREFIX}${id}.json`);
     const tmpPath = `${cmdPath}.tmp`;
     const ackPath = path.join(bridgeDir, `${ACK_PREFIX}${id}.json`);
+    if (!cleanup) checkOwner();
+    if (Date.now() >= verifyDeadline) throw fail('timeout', '画面验证已超时');
+    if (input) {
+      if (cleanupRequired) throw fail('input_state_unknown', '上次输入状态未知，请先停止电脑控制并确认输入已释放');
+      const settings = loadSettings();
+      if (!settings.enabled || readStatus()?.permission !== 'granted') {
+        throw fail('permission_needed', '派发前电脑控制或权限已关闭');
+      }
+      if (type === 'launch') assertAllowedBundles({ bundle_id: args.bundleName }, settings, 'computer_get_state');
+    }
     const payload = { id, token, type, args: args ?? {} };
     ensureBridgeDir();
     fs.writeFileSync(tmpPath, `${JSON.stringify(payload)}\n`, 'utf8');
     fs.renameSync(tmpPath, cmdPath);
-    const deadline = Date.now() + timeoutMs;
+    if (input) {
+      state.frame = null;
+      if (type === 'launch' && owner.internal) interaction.prepared(args.bundleName);
+      owner.sent = true;
+      owner.pending = path.join(bridgeDir, `cancel-${id}.json`);
+    }
+    const deadline = Math.min(Date.now() + timeoutMs, verifyDeadline);
     try {
       while (Date.now() < deadline) {
         const ack = readJsonFile(ackPath);
         if (ack && ack.id === id) {
+          if (input) {
+            try { fs.rmSync(owner.pending, { force: true }); } catch { /* :cua 也会清理 */ }
+            owner.pending = null;
+            if (ack.error?.code === 'release_failed') cleanupRequired = true;
+          }
+          if (!cleanup) checkOwner();
           if (ack.ok === true) return ack.data ?? {};
           const code = typeof ack.error?.code === 'string' && ack.error.code.length > 0 ? ack.error.code : 'internal';
           const message = typeof ack.error?.message === 'string' ? ack.error.message : '电脑控制执行端返回失败';
-          throw fail(mapHelperCode(code), message, false);
+          throw fail(mapHelperCode(code), message, input);
         }
-        await sleep(POLL_MS);
+        if (!input && !cleanup) checkOwner();
+        await sleep(Math.min(POLL_MS, verifyDeadline - Date.now()));
       }
-      throw fail('timeout', `电脑控制执行端在 ${timeoutMs}ms 内未应答（命令类型 ${type}）；请重新观察后再决定，不要盲目重试`, true);
+      if (input) {
+        cleanupRequired = true;
+        interrupt('timeout');
+      }
+      throw fail('timeout', `电脑控制执行端在 ${timeoutMs}ms 内未应答（命令类型 ${type}）；请重新观察后再决定，不要盲目重试`, input);
     } finally {
       try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
       try { fs.rmSync(cmdPath, { force: true }); } catch { /* ignore */ }
@@ -1120,6 +1185,8 @@ function registerComputerControl(ctx, options) {
             tool: typeof entry.tool === 'string' ? entry.tool : '',
             ok: entry.ok === true,
             ...(typeof entry.code === 'string' ? { code: entry.code } : {}),
+            ...(typeof entry.source === 'string' ? { source: entry.source } : {}),
+            ...(typeof entry.follow_up === 'string' ? { follow_up: entry.follow_up } : {}),
             ...(typeof entry.ms === 'number' ? { ms: entry.ms } : {}),
             ...(typeof entry.bundle === 'string' && entry.bundle.length > 0 ? { bundle: entry.bundle } : {}),
           });
@@ -1147,6 +1214,13 @@ function registerComputerControl(ctx, options) {
     if (typeof state.idleTimer.unref === 'function') state.idleTimer.unref();
   }
   async function stopHelper(silent) {
+    if (stopping) return stopping;
+    interrupt('stop');
+    stopping = cleanupHelper(silent);
+    try { return await stopping; } finally { stopping = null; }
+  }
+
+  async function cleanupHelper(silent) {
     state.recordingActive = false;
     clearIdleTimer();
     if (readToken().length === 0) {
@@ -1154,10 +1228,15 @@ function registerComputerControl(ctx, options) {
       return { stopped: true, running: false };
     }
     try {
-      await callBridge('exec', { ops: [{ op: 'reset' }] }, 3000);
-    } catch { /* 执行端可能已退出 */ }
+      await callBridge('exec', { ops: [{ op: 'reset' }] }, 3000, true);
+      cleanupRequired = false;
+    } catch {
+      cleanupRequired = true;
+      if (!silent) throw fail('input_state_unknown', '未收到原生释放回执，输入状态未知，请检查后重试停止');
+      return { stopped: false, running: true };
+    }
     try {
-      await callBridge('shutdown', {}, 3000);
+      await callBridge('shutdown', {}, 3000, true);
       return { stopped: true, running: false };
     } catch (error) {
       // 执行端无应答时尽力清理遗留桥文件，避免 UI 一直显示 bridgeAlive。
@@ -1243,8 +1322,13 @@ function registerComputerControl(ctx, options) {
     return out;
   }
 
-  async function captureScreenshot(settings, timeoutMs, format = 'jpeg') {
-    const shot = await callBridge('screenshot', { displayId: 0, ...(format === 'png' ? { format: 'png' } : {}) }, timeoutMs);
+  async function captureScreenshot(settings, timeoutMs, format = 'jpeg', publish = true) {
+    if (publish) state.frame = null;
+    const shot = await callBridge('screenshot', {
+      displayId: 0,
+      ...(owner?.realtime ? { digest: true } : {}),
+      ...(format === 'png' ? { format: 'png' } : {}),
+    }, timeoutMs);
     const file = typeof shot?.path === 'string' ? shot.path : '';
     if (file === '') throw fail('screenshot_unavailable', 'screenshot: bridge returned no path');
     let bytes = 0;
@@ -1258,7 +1342,12 @@ function registerComputerControl(ctx, options) {
     const height = Number(shot.height) || 0;
     const displayWidth = Number(shot.display_width) || width;
     const displayHeight = Number(shot.display_height) || height;
-    if (width > 0 && height > 0) {
+    const frame = {
+      id: crypto.randomUUID(), path: file, width, height, display_width: displayWidth, display_height: displayHeight,
+      hash: shot.digest?.hash, revision: owner?.revision,
+    };
+    if (publish && width > 0 && height > 0) {
+      state.frame = frame;
       state.shot = {
         width,
         height,
@@ -1268,7 +1357,8 @@ function registerComputerControl(ctx, options) {
       state.lastShotPath = file;
     }
     return {
-      id: `arkts-${Date.now()}`,
+      id: frame.id,
+      frame,
       ok: true,
       path: file,
       bytes,
@@ -1283,7 +1373,7 @@ function registerComputerControl(ctx, options) {
     };
   }
 
-  /** P0-3：按配置与最新截图算出内容区 ROI（image 坐标）；无法确定时返回 null（整屏）。 */
+  /** screen_digest 采集未缩放的 PixelMap，ROI 必须按物理像素计算。 */
   function digestRegionFor(settings, override) {
     const shot = state.shot;
     if (shot === null || !(shot.width > 0) || !(shot.height > 0)) return null;
@@ -1295,17 +1385,21 @@ function registerComputerControl(ctx, options) {
       if (!Number.isFinite(num)) return 0;
       return Math.min(0.4, Math.max(0, num));
     };
-    const left = Math.floor(shot.width * ratio(cfg.left));
-    const right = shot.width - Math.floor(shot.width * ratio(cfg.right));
-    const top = Math.floor(shot.height * ratio(cfg.top));
-    const bottom = shot.height - Math.floor(shot.height * ratio(cfg.bottom));
+    const width = shot.display_width || shot.width;
+    const height = shot.display_height || shot.height;
+    const left = Math.floor(width * ratio(cfg.left));
+    const right = width - Math.floor(width * ratio(cfg.right));
+    const top = Math.floor(height * ratio(cfg.top));
+    const bottom = height - Math.floor(height * ratio(cfg.bottom));
     if (right - left < 2 || bottom - top < 2) return null;
     return { x: left, y: top, width: right - left, height: bottom - top };
   }
 
-  async function screenDigestOnce(timeouts, region) {
+  async function screenDigestOnce(timeouts, region, verifyDeadline = Infinity) {
     const args = region ? { region } : {};
-    const result = await callBridge('screen_digest', args, Math.min(timeouts.commandMs || 30000, 5000));
+    const timeoutMs = Math.min(timeouts.commandMs || 30000, 5000, verifyDeadline - Date.now());
+    if (timeoutMs <= 0) throw fail('timeout', '画面验证已超时');
+    const result = await callBridge('screen_digest', args, timeoutMs, false, verifyDeadline);
     const hash = typeof result?.hash === 'string' ? result.hash : '';
     if (hash.length === 0) throw fail('screenshot_unavailable', 'screen_digest 未返回有效 hash');
     return {
@@ -1330,18 +1424,36 @@ function registerComputerControl(ctx, options) {
     let polls = 0;
     let last = null;
     let lastError = '';
-    let intervalMs = VERIFY_INTERVAL_MS;
-    while (Date.now() - started < timeoutMs) {
-      await sleep(Math.min(intervalMs, Math.max(1, timeoutMs - (Date.now() - started))));
+    const deadline = started + timeoutMs;
+    let readMs = 0;
+    while (Date.now() < deadline) {
+      checkOwner();
+      // 只在验证窗口内串行取摘要。退避期间仍可取消，读取和等待共用同一截止时间。
+      const due = Math.min(deadline, Date.now() + sampleDelay(polls, changed, readMs));
+      while (Date.now() < due) {
+        await sleep(Math.min(50, due - Date.now()));
+        checkOwner();
+      }
+      const readStart = Date.now();
+      if (readStart >= deadline) break;
       polls += 1;
       try {
-        last = await screenDigestOnce(timeouts, region);
+        const sample = await screenDigestOnce(timeouts, region, deadline);
+        if (Date.now() >= deadline) break;
+        last = sample;
       } catch (error) {
+        checkOwner();
+        if (error?.code === 'permission_needed' || error?.code === 'interaction_cancelled') throw error;
+        // 缺帧期间无法证明画面一直稳定，后续成功帧必须重新计满稳定时长。
+        changed = false;
+        stableSince = 0;
+        last = null;
         lastError = String(error?.message ?? error).slice(0, 120);
         continue;
+      } finally {
+        readMs = Date.now() - readStart;
       }
       if (last.hash !== baseline.hash) {
-        intervalMs = VERIFY_INTERVAL_MS;
         if (!changed) {
           changed = true;
           lastHash = last.hash;
@@ -1356,13 +1468,13 @@ function registerComputerControl(ctx, options) {
           stableSince = Date.now();
         }
       } else {
-        intervalMs = Math.min(VERIFY_INTERVAL_MAX_MS, Math.max(VERIFY_INTERVAL_MS, Math.ceil(intervalMs * 1.35)));
         if (changed) {
           changed = false;
           stableSince = 0;
         }
       }
     }
+    checkOwner();
     const waitMs = Date.now() - started;
     const receipt = {
       requested: true,
@@ -1387,7 +1499,19 @@ function registerComputerControl(ctx, options) {
     const prepared = prepareOps(ops, coordSpace);
     const wantVerify = args?.verify_change === true || args?.verify === true;
     let baseline = null;
-    if (wantVerify) {
+    if (owner.realtime) {
+      // 当前画面和模型实际看到的同一源帧比较。新命令只能消耗一次该帧。
+      const frame = owner.nextFrame || state.frame;
+      owner.nextFrame = null;
+      if (!frame?.hash || frame.revision !== owner.revision) {
+        throw fail('fresh_frame_required', '请先获取当前任务的新截图，再决定下一步');
+      }
+      baseline = await screenDigestOnce(timeouts, { x: 0, y: 0, width: frame.display_width, height: frame.display_height });
+      if (baseline.hash !== frame.hash || baseline.width !== frame.display_width || baseline.height !== frame.display_height) {
+        state.frame = null;
+        throw fail('stale_frame', '画面在推理期间改变，请重新截图确认目标位置');
+      }
+    } else if (wantVerify) {
       try {
         baseline = await screenDigestOnce(timeouts, digestRegionFor(loadSettings(), args && args.digest_ignore));
       } catch {
@@ -1428,6 +1552,128 @@ function registerComputerControl(ctx, options) {
       if (step[field] !== undefined) out[field] = step[field];
     }
     return out;
+  }
+
+  async function readFrame(frame, timeouts) {
+    if (!frame?.hash || frame.revision !== owner.revision) return null;
+    if (owner.ocr?.id === frame.id) return owner.ocr.raw;
+    try {
+      const raw = await callBridge('ocr_locate', { imagePath: frame.path }, timeouts.commandMs);
+      if (raw.width !== frame.width || raw.height !== frame.height || !raw.lines?.length) return null;
+      owner.ocr = { id: frame.id, raw };
+      return raw;
+    } catch {
+      checkOwner();
+      return null;
+    }
+  }
+
+  // 仅在父动作 ACK 和稳定性验证后调用，永不更新主会话的截图与坐标系。
+  async function observeAfter(source, settings) {
+    try {
+      const { frame } = await captureScreenshot(settings, settings.timeouts.commandMs, 'jpeg', false);
+      if (frame.path === source.path || frame.width !== source.width || frame.height !== source.height ||
+          frame.display_width !== source.display_width || frame.display_height !== source.display_height ||
+          !frame.hash || frame.hash === source.hash) return null;
+      const raw = await readFrame(frame, settings.timeouts);
+      return raw ? { frame, raw } : null;
+    } catch {
+      checkOwner();
+      return null;
+    }
+  }
+
+  function exactTarget(raw, label) {
+    // 普通 find_text 允许相似度；自动点击只认独立、唯一、完整的 OCR 行。
+    const matches = (raw?.lines || []).filter(line => line.text?.trim() === label);
+    if (matches.length !== 1) return null;
+    const hit = scoreOcrCandidates({ lines: matches }, label, 1, 1)[0];
+    return hit?.text === label ? hit.target : null;
+  }
+
+  function unsafeScreen(raw) {
+    return !raw || raw.lines.some(l => /授权|删除|密码|验证码|确认支付|购买|提交|允许访问|确定要|发送|取消/.test(l.text));
+  }
+
+  function startPrediction(name, frame, plan) {
+    const key = JSON.stringify([owner.revision, frame.hash, name, plan.anchor, plan.intent]);
+    if (predictionCache?.key === key) return predictionCache;
+
+    const controller = new AbortController();
+    owner.predictor = controller;
+    const pending = { key, result: null };
+    predictionCache = pending;
+    const timeout = setTimeout(() => controller.abort(), 3000);
+    interaction.predict(name, controller.signal).then(result => {
+      if (!controller.signal.aborted) pending.result = result;
+    }).catch(() => {}).finally(() => clearTimeout(timeout));
+    return pending;
+  }
+
+  async function guardedStep(name, args, settings, plan) {
+    const source = owner.nextFrame || state.frame;
+    const before = await readFrame(source, settings.timeouts);
+    const stop = reason => ({ action_sent: false, follow_up: { status: reason, action_sent: false } });
+    if (plan.target) {
+      if (unsafeScreen(before)) return stop('observation_required');
+      if (before.lines.some(l => l.text?.includes(plan.target))) return stop('found');
+      if (!['up', 'down'].includes(args.scroll_direction) || args.delta_lines_x != null || args.delta_lines_y != null) {
+        return stop('unsupported_scroll');
+      }
+    }
+    const anchor = !plan.target && exactTarget(before, plan.anchor);
+    const button = !plan.target && exactTarget(before, plan.intent.page_button);
+    const page = pageNumber(before);
+    const eligible = !plan.target && anchor && button && page > 0 && !unsafeScreen(before) &&
+      !before.lines.some(l => l.text?.trim() === plan.intent.when_text);
+    const prediction = eligible && plan.parallel ? startPrediction(name, source, plan) : null;
+    const started = Date.now();
+    const result = await executeTool(name, { ...args, follow_up: undefined, verify_change: true,
+      ...(plan.target ? { scroll_amount: Math.min(0.5, Number(args.scroll_amount) || 0.5) } : {}) });
+    const skip = status => ({ ...result, follow_up: { status, action_sent: false } });
+    checkOwner();
+    const receipt = result.verification || result;
+    if (!receipt.changed || !receipt.stable || receipt.timed_out) return skip('not_stable');
+    if (!plan.target && !eligible) return skip('missing_anchor');
+    const after = await observeAfter(source, settings);
+    if (!after || unsafeScreen(after.raw)) return skip('observation_required');
+    if (plan.target) {
+      if (after.raw.lines.some(l => l.text?.includes(plan.target))) return skip('found');
+      owner.nextFrame = after.frame;
+      return skip('not_found');
+    }
+    if (prediction && !accepts(plan.intent, prediction.result)) return skip('prediction_missed');
+    if (Date.now() - started > 8000) return skip('expired');
+    const value = exactTarget(after.raw, plan.intent.when_text);
+    if (plan.intent.when_text.endsWith('%')) {
+      const numbers = before.lines.filter(line => /^\d+(?:\.\d+)?%$/.test(line.text?.trim()));
+      const oldValue = numbers.length === 1 && exactTarget(before, numbers[0].text.trim());
+      // 防止文档正文里偶然出现 125% 被当成工具栏的缩放值。
+      if (!value || !oldValue || Math.abs(value.x - oldValue.x) > 16 || Math.abs(value.y - oldValue.y) > 5) {
+        return skip('condition_missed');
+      }
+    }
+    if (!value || pageNumber(after.raw) !== page ||
+        !sameTarget(anchor, exactTarget(after.raw, plan.anchor))) return skip('condition_missed');
+    const target = exactTarget(after.raw, plan.intent.page_button);
+    if (!sameTarget(button, target)) return skip('target_changed');
+    checkOwner();
+    owner.nextFrame = after.frame;
+    const clickStarted = Date.now();
+    let click;
+    try {
+      click = await executeTool('computer_click', { target, verify_change: true });
+      audit({ tool: 'computer_click', source: 'follow_up', ok: true, ms: Date.now() - clickStarted });
+    } catch (error) {
+      audit({ tool: 'computer_click', source: 'follow_up', ok: false, code: error.code, ms: Date.now() - clickStarted });
+      throw error;
+    }
+    const final = click.verification?.stable ? await observeAfter(after.frame, settings) : null;
+    const expectedPage = page + (plan.intent.page_button === '下一页' ? 1 : -1);
+    const verified = final && expectedPage > 0 && !unsafeScreen(final.raw) &&
+      sameTarget(anchor, exactTarget(final.raw, plan.anchor)) && pageNumber(final.raw) === expectedPage;
+    return { ...result, follow_up: { action_sent: true, status: verified ? 'page_verified' : 'check_page',
+      verification: click.verification } };
   }
 
   async function executeTool(toolName, argsInput) {
@@ -1486,6 +1732,12 @@ function registerComputerControl(ctx, options) {
 
       // —— 执行类工具：先过 enabled + 双权限门禁（必要时按需拉起 :cua 并等状态） ——
       await ensureReady(settings, timeouts);
+      checkOwner();
+      if (owner?.realtime && args.follow_up && toolName !== 'computer_actions') {
+        const plan = followPlan(interaction.goal, toolName, args);
+        if (plan) return await guardedStep(toolName, args, settings, plan);
+        if (args.follow_up.until_text) throw fail('invalid_request', '滚动目标必须来自当前语音，需重新确认');
+      }
 
       switch (toolName) {
         case 'computer_list_apps': {
@@ -1524,7 +1776,8 @@ function registerComputerControl(ctx, options) {
           }
           let app = pseudoApp();
           let launched;
-          if (appRef && appRef.bundle_id !== 'ohos.desktop') {
+          const prepared = owner.realtime && appRef && appRef.bundle_id === interaction.preparedBundle;
+          if (appRef && appRef.bundle_id !== 'ohos.desktop' && !prepared) {
             launched = await callBridge('launch', {
               bundleName: appRef.bundle_id,
               ...(appRef.ability ? { ability: appRef.ability } : {}),
@@ -1549,6 +1802,7 @@ function registerComputerControl(ctx, options) {
             app,
             state_id: `ohos-desktop-${Date.now()}`,
             ...(launched ? { launched } : {}),
+            ...(prepared ? { launch_skipped: '已尝试提前启动该应用，请查看当前画面' } : {}),
             elements: [],
             window: target
               ? { window_id: 1, title: '', bounds: `[${target.left}, ${target.top}, ${target.width}, ${target.height}]`, display_id: 0 }
@@ -1575,6 +1829,7 @@ function registerComputerControl(ctx, options) {
               const shotFormat = args.screenshot_format === 'png' ? 'png' : 'jpeg';
               const shot = await captureScreenshot(settings, timeouts.commandMs, shotFormat);
               payload.capture = {
+                frame_id: shot.id,
                 provider: shot.provider,
                 bytes: shot.bytes,
                 width: shot.width,
@@ -1595,8 +1850,7 @@ function registerComputerControl(ctx, options) {
             }
           }
           state.lastApp = app;
-          /* 新一次观察即视为"重新看屏"，清掉同目标重复动作的计数。 */
-          if (includeScreenshot) actionGuard.reset();
+          // 截图只更新观察，不能绕过重复动作保护。
           scheduleIdleShutdown();
           auditBundle = auditBundle || app?.bundle_id || '';
           return payload;
@@ -1992,11 +2246,17 @@ function registerComputerControl(ctx, options) {
           if (list.length === 0 || list.length > 4) {
             throw fail('invalid_request', 'computer_actions 需要 actions 数组，1-4 个原子动作');
           }
+          const search = owner.realtime && args.follow_up?.until_text;
+          if (search && !list.every(s => s?.kind === 'scroll' && s.scroll_direction === list[0].scroll_direction
+            && s.target?.x === list[0].target?.x && s.target?.y === list[0].target?.y)) {
+            throw fail('invalid_request', '查找时只能提交同一区域、同一方向的滚动');
+          }
           const stopOnNoChange = args.stop_on_no_change !== false;
           const results = [];
           let stoppedAt = 0;
           let stoppedReason = '';
           for (let index = 0; index < list.length; index += 1) {
+            checkOwner();
             const step = list[index];
             if (!isPlainObject(step) || typeof step.kind !== 'string') {
               throw fail('invalid_request', `第 ${index + 1} 步缺少 kind`);
@@ -2008,7 +2268,9 @@ function registerComputerControl(ctx, options) {
             }
             let stepResult;
             try {
-              stepResult = await executeTool(tool, actionStepArgsOf(kind, step));
+              const stepArgs = actionStepArgsOf(kind, step);
+              if (search || list.length === 1) stepArgs.follow_up = args.follow_up;
+              stepResult = await executeTool(tool, stepArgs);
             } catch (error) {
               const code = typeof error?.code === 'string' && error.code.length > 0 ? error.code : 'internal';
               const message = error instanceof Error ? error.message : String(error);
@@ -2023,6 +2285,12 @@ function registerComputerControl(ctx, options) {
               ...(verification ? { verification } : {}),
               result: stepResult,
             });
+            if ((search && stepResult.follow_up?.status !== 'not_found') ||
+                (owner.realtime && !search && index + 1 < list.length)) {
+              stoppedAt = index + 1;
+              stoppedReason = stepResult.follow_up?.status || 'fresh_frame_required';
+              break;
+            }
             if (verification && verification.changed === false && stopOnNoChange) {
               stoppedAt = index + 1;
               stoppedReason = 'changed_false';
@@ -2049,34 +2317,55 @@ function registerComputerControl(ctx, options) {
       }
     } finally {
       // 审计在 executeWithAudit 中统一写入（成功/失败都记），这里只交出目标 bundle。
-      state.currentAuditBundle = auditBundle;
+      if (owner && toolName !== 'computer_stop' && auditBundle) owner.bundle = auditBundle;
       void started;
     }
   }
 
   // 统一审计包装：只记工具名/结果/耗时，不记输入文本、截图内容或 token。
-  async function executeWithAudit(toolName, args) {
+  async function executeWithAudit(toolName, args, origin, internal, response) {
     const startedAt = Date.now();
+    let lease = null;
+    const disconnected = () => { if (lease && owner === lease) interrupt('disconnected'); };
     try {
       /*
        * 语音伴随模式门禁（2026-12-22）：dry-run / guide 只允许观察类工具，
        * 写操作在进入 :cua 桥之前就被拦住；未武装或 drive 模式时完全放行，
        * 不影响普通 CUA 会话。门禁放在审计包装内，拦截也会留下审计记录。
        */
-      const companionGate = typeof opts.companionGate === 'function' ? opts.companionGate(toolName) : null;
+      const companionGate = typeof opts.companionGate === 'function' ? opts.companionGate(toolName, args) : null;
       if (companionGate !== null && companionGate !== undefined) {
         throw fail(companionGate.code || 'companion_readonly',
           companionGate.message || `语音伴随模式已拦截 ${toolName}`);
+      }
+      const denied = interaction?.admit(toolName, origin, internal);
+      if (denied) throw fail('interaction_rejected', denied);
+      // 不排队旧坐标。停止走独立取消路径，不能等待持锁的拖动结束。
+      if (toolName !== 'computer_stop') {
+        if (owner || stopping) throw fail('control_busy', '另一个操作尚未结束，请稍后重新观察');
+        owner = lease = { name: toolName, args, internal: !!internal, revision: interaction?.revision, realtime: !!interaction?.active,
+          sent: false, pending: null, cancelled: '', predictor: null, bundle: '' };
+        if (response?.destroyed) interrupt('disconnected');
+        response?.once?.('close', disconnected);
+        checkOwner();
       }
       const guardDenied = progressGuard.check(toolName);
       if (guardDenied !== null) {
         throw fail(guardDenied.code, guardDenied.message);
       }
       const result = await executeTool(toolName, args);
+      if (lease) checkOwner();
+      if (lease?.realtime && lease.sent) {
+        const outcome = result.follow_up?.status || result.stopped_reason || result.steps?.[0]?.result?.follow_up?.status;
+        const progress = { page_verified: '已翻页并核对页码', check_page: '已尝试翻页，请核对页码', found: '已找到目标文字并停止滚动' };
+        interaction.record(progress[outcome] || '上一步已收到执行回执，仍需确认画面');
+      }
       state.lastError = '';
-      const bundle = state.currentAuditBundle;
-      state.currentAuditBundle = '';
-      audit({ tool: toolName, ...(bundle ? { bundle } : {}), ok: true, ms: Date.now() - startedAt });
+      const bundle = lease?.bundle;
+      audit({ tool: toolName, ...(bundle ? { bundle } : {}), ok: true,
+        ...(lease?.internal ? { source: 'early' } : {}),
+        ...(result.follow_up ? { follow_up: result.follow_up.status } : {}),
+        ...(lease?.predictor ? { prediction: true } : {}), ms: Date.now() - startedAt });
       return result;
     } catch (error) {
       const code = typeof error?.code === 'string' && error.code.length > 0 ? error.code : 'internal';
@@ -2084,10 +2373,21 @@ function registerComputerControl(ctx, options) {
       if (code !== 'cua_circuit_open' && CUA_HARD_FAILURE_CODES.has(code)) {
         progressGuard.recordFailure(code);
       }
-      const bundle = state.currentAuditBundle;
-      state.currentAuditBundle = '';
+      const bundle = lease?.bundle;
       audit({ tool: toolName, ...(bundle ? { bundle } : {}), ok: false, code, ms: Date.now() - startedAt });
+      if (lease?.sent) {
+        if (lease.realtime && interaction.active && (!lease.cancelled || lease.cancelled === 'speech')) {
+          interaction.record('已下发输入，结果待重新观察');
+        }
+        throw fail(code, state.lastError, true);
+      }
       throw error;
+    } finally {
+      if (lease) {
+        lease.predictor?.abort();
+        response?.off?.('close', disconnected);
+        if (owner === lease) owner = null;
+      }
     }
   }
 
@@ -2293,7 +2593,7 @@ function registerComputerControl(ctx, options) {
         const toolName = typeof body.tool === 'string' ? body.tool.trim() : '';
         if (toolName === '') { sendJson(response, 400, { ok: false, code: 'invalid_request', message: 'missing tool', action_sent: false }); return; }
         try {
-          const data = await executeWithAudit(toolName, body.args);
+          const data = await executeWithAudit(toolName, body.args, body.origin, null, response);
           sendJson(response, 200, { ok: true, data });
         } catch (error) {
           const code = typeof error?.code === 'string' && error.code.length > 0 ? error.code : 'internal';

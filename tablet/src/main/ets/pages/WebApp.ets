@@ -8290,7 +8290,11 @@ struct WebApp {
     if (this.launchUrl.length === 0) return;
     const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     if (ctx === undefined) return;
-    FloatingBallService.startPolling(ctx, this.launchUrl);
+    if (/^http:\/\/127\.0\.0\.1:\d+\//.test(this.launchUrl)) {
+      FloatingBallService.startPolling(ctx, this.launchUrl, 'FloatingBallAbility');
+    } else {
+      FloatingBallService.startPolling(ctx, this.launchUrl);
+    }
   }
 
   private onLaunchUrlChanged(): void {

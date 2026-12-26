@@ -2,7 +2,7 @@ import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window, display } from '@kit.ArkUI';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { watchGripHandedness } from 'platform';
+import { FloatingBallService, watchGripHandedness } from 'platform';
 
 const DOMAIN: number = 0xD5A2;
 const TAG: string = 'floating-ball-ability';
@@ -83,6 +83,7 @@ export default class FloatingBallAbility extends UIAbility {
       await host.setWindowTopmost(true);
       try {
         await host.setWindowFocusable(false);
+        await host.setWindowTouchable(false);
       } catch (e) { /* 忽略 */ }
 
       const options: window.SubWindowOptions = {
@@ -113,6 +114,10 @@ export default class FloatingBallAbility extends UIAbility {
 
       await host.moveWindowTo(Math.round(x + (this.ballW - 24) / 2), Math.round(y + (this.ballH - 24) / 2));
       await host.showWindow();
+      FloatingBallService.setMoveHandler((): void => {
+        this.side = this.side === 'left' ? 'right' : 'left';
+        this.place(this.side);
+      });
       await sub.showWindow();
       AppStorage.setOrCreate<boolean>('dshFloatingCustomAlive', true);
       this.stopGrip = watchGripHandedness((side): void => {
@@ -160,6 +165,7 @@ export default class FloatingBallAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    FloatingBallService.setMoveHandler();
     AppStorage.setOrCreate<boolean>('dshFloatingCustomAlive', false);
     if (this.stopGrip !== undefined) {
       this.stopGrip();

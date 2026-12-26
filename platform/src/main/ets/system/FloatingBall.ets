@@ -4,7 +4,7 @@
  * 数据源：宿主 `/dshm-floating/api/status`（由 hostcore/app/dshm-floating.cjs 提供，
  * 基于会话事件 turn/start · turn/end · approval/asked · approval/decided 统计）。
  * 本服务只做三件事：
- *   1. 轮询宿主状态（3 s）：开关打开时创建/启动闪控球，关闭时停止；
+ *   1. 轮询宿主状态：普通闪控球和用户主动开启的实时操控使用各自的开关；
  *   2. 内容变化时 updateFloatingBall（模板不可变）；
  *   3. 点击 → restoreMainWindow 回到 DSHM 主窗。
  *
@@ -14,7 +14,7 @@
  *   · 用户在系统层删除闪控球时，回写开关为关闭，避免被自动拉起。
  */
 import { floatingBall, window } from '@kit.ArkUI';
-import { common, Want } from '@kit.AbilityKit';
+import { common, Want, StartOptions } from '@kit.AbilityKit';
 import { http } from '@kit.NetworkKit';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -29,11 +29,17 @@ export const FLOATING_MAIN_FOREGROUND_KEY: string = 'dshFloatingMainForeground';
 export interface FloatingStatus {
   ok?: boolean;
   enabled?: boolean;
+  realtime?: boolean;
   state?: string;
   running?: number;
   waiting?: number;
   title?: string;
   content?: string;
+  deviceIntent?: string;
+  deviceHint?: string;
+  deviceRunning?: boolean;
+  voiceTarget?: string;
+  moveAside?: boolean;
   sessionTitle?: string;
   bgColor?: string;
   fgColor?: string;
@@ -46,12 +52,18 @@ export interface FloatingStatus {
 /**
  * 拉取宿主任务状态：端点字面量只保留这一处。失败/非 200/空响应一律返回 null（调用方静默跳过本轮）。
  */
-export async function fetchFloatingStatus(origin: string): Promise<FloatingStatus | null> {
+export async function fetchFloatingStatus(origin: string, withVoice: boolean = false): Promise<FloatingStatus | null> {
   if (origin.length === 0) return null;
   const request = http.createHttp();
   try {
+    const headers: Record<string, string> = {};
+    if (withVoice && /^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) {
+      headers['x-dshm-token'] = AppStorage.get<string>('dshLastHostToken') ?? '';
+    }
     const response = await request.request(origin + '/dshm-floating/api/status', {
       method: http.RequestMethod.GET,
+      header: headers,
+      usingCache: false,
       expectDataType: http.HttpDataType.STRING,
       connectTimeout: 2000,
       readTimeout: 2000,
@@ -89,11 +101,40 @@ export class FloatingBallService {
   /** PC/平板应用自绘悬浮球 Ability 名（空 = 使用系统闪控球模板） */
   private static customAbilityName: string = '';
   private static customLaunchAt: number = 0;
+  private static customTried: boolean = false;
+  private static trackedWindow: window.Window | undefined = undefined;
+  // 换边回调属于同进程的 Ability，不能交给 ArkUI 的响应式存储代理。
+  private static moveBall: (() => void) | undefined = undefined;
+
+  static setMoveHandler(move?: () => void): void {
+    FloatingBallService.moveBall = move;
+  }
+
+  static moveAside(): void {
+    FloatingBallService.moveBall?.();
+  }
+
+  // PC 模式切换应用时前一个窗口仍可处于前台。只在主窗有焦点时首次拉起子窗。
+  private static focusChanged(event: window.WindowEventType): void {
+    if (event === window.WindowEventType.WINDOW_ACTIVE) {
+      AppStorage.setOrCreate<boolean>(FLOATING_MAIN_FOREGROUND_KEY, true);
+    } else if (event === window.WindowEventType.WINDOW_INACTIVE || event === window.WindowEventType.WINDOW_HIDDEN) {
+      AppStorage.setOrCreate<boolean>(FLOATING_MAIN_FOREGROUND_KEY, false);
+    }
+  }
+
+  private static watchFocus(win?: window.Window): void {
+    if (FloatingBallService.trackedWindow === win) return;
+    try {
+      FloatingBallService.trackedWindow?.off('windowEvent', FloatingBallService.focusChanged);
+      FloatingBallService.trackedWindow = win;
+      win?.on('windowEvent', FloatingBallService.focusChanged);
+    } catch (_e) { /* 旧版本仍走前后台事件 */ }
+  }
 
   /**
    * 传入 UIAbilityContext 与宿主 launchUrl（形如 http://127.0.0.1:3120/?token=…）。
-   * customAbilityName 非空时优先拉起应用自绘悬浮球（沉浸光感 + 握姿）；
-   * 未存活时仍用系统闪控球兜底，杜绝无球可用。
+   * 只有本机平板启动实时操控时才拉起自绘窗，普通悬浮球仍走原系统模板。
    */
   static startPolling(context: common.UIAbilityContext, launchUrl: string,
     customAbilityName: string = ''): void {
@@ -104,8 +145,11 @@ export class FloatingBallService {
     FloatingBallService.origin = match[0];
     FloatingBallService.bundleName = context.abilityInfo.bundleName;
     FloatingBallService.moduleName = context.abilityInfo.moduleName;
+    FloatingBallService.customAbilityName = customAbilityName;
+    try {
+      FloatingBallService.watchFocus(customAbilityName ? context.windowStage.getMainWindowSync() : undefined);
+    } catch (_e) { /* 窗口重建中 */ }
     if (customAbilityName.length > 0) {
-      FloatingBallService.customAbilityName = customAbilityName;
       /* 首次启动未收到生命周期回调前按前台处理：避免应用内先弹出自绘球。 */
       if (AppStorage.get<boolean>(FLOATING_MAIN_FOREGROUND_KEY) === undefined) {
         AppStorage.setOrCreate<boolean>(FLOATING_MAIN_FOREGROUND_KEY, true);
@@ -113,25 +157,26 @@ export class FloatingBallService {
     }
     if (FloatingBallService.timer >= 0) return;
     void FloatingBallService.tick();
-    FloatingBallService.timer = setInterval((): void => { void FloatingBallService.tick(); }, 3000);
+    FloatingBallService.timer = setInterval((): void => { void FloatingBallService.tick(); },
+      customAbilityName.length > 0 ? 700 : 3000);
   }
 
   static stopPolling(): void {
+    FloatingBallService.watchFocus();
     if (FloatingBallService.timer >= 0) {
       clearInterval(FloatingBallService.timer);
       FloatingBallService.timer = -1;
     }
   }
 
-  /** 主应用回前台：自绘球页面监听同一键后自行结束，前台周期内不再拉起。 */
+  /** 主应用回前台。 */
   static noteMainForeground(): void {
     AppStorage.setOrCreate<boolean>(FLOATING_MAIN_FOREGROUND_KEY, true);
   }
 
-  /** 主应用切后台：立即按上一轮状态同步一次，尽快拉起自绘球（系统球由 framework 隐藏）。 */
+  /** 主应用切后台。后台不能再启动独立 Ability，自绘窗必须预先创建。 */
   static noteMainBackground(): void {
     AppStorage.setOrCreate<boolean>(FLOATING_MAIN_FOREGROUND_KEY, false);
-    FloatingBallService.customLaunchAt = 0;
     if (FloatingBallService.timer >= 0) {
       void FloatingBallService.tick(true);
     }
@@ -157,27 +202,17 @@ export class FloatingBallService {
        * 再决定是否启停闪控球。
        */
       if (typeof status.privacy === 'boolean') await FloatingBallService.applyPrivacy(status.privacy);
-      if (FloatingBallService.customAbilityName.length > 0) {
-        if (status.enabled !== true) {
-          await FloatingBallService.syncOff();
-          return;
-        }
-        const foreground: boolean =
-          AppStorage.get<boolean>(FLOATING_MAIN_FOREGROUND_KEY) === true;
-        if (foreground) {
-          /* 主应用在前台：自绘球页面自行结束；保持系统模板球关闭，避免双球/前台弹球。 */
-          await FloatingBallService.syncOff();
-          return;
-        }
+      if (FloatingBallService.customAbilityName.length > 0 && status.realtime === true) {
+        await FloatingBallService.syncOff();
         const alive: boolean = AppStorage.get<boolean>('dshFloatingCustomAlive') === true;
-        if (!alive) {
+        if (!alive && !FloatingBallService.customTried && AppStorage.get<boolean>(FLOATING_MAIN_FOREGROUND_KEY)) {
+          FloatingBallService.customTried = true;
           FloatingBallService.ensureCustomBall(force);
-        } else {
-          // 自绘球已存活：停掉系统模板球，避免同时出现两个悬浮球。
-          await FloatingBallService.syncOff();
         }
         return;
       }
+      FloatingBallService.customTried = false;
+      FloatingBallService.customLaunchAt = 0;
       if (!FloatingBallService.supported()) {
         await FloatingBallService.syncOff();
         return;
@@ -228,11 +263,12 @@ export class FloatingBallService {
         abilityName: FloatingBallService.customAbilityName,
         moduleName: FloatingBallService.moduleName
       };
-      ctx.startAbility(want).catch((e: BusinessError): void => {
-        hilog.warn(DOMAIN, TAG, '拉起自绘悬浮球失败（回退系统球）：%{public}s', e.message ?? String(e));
+      const options: StartOptions = { windowCreateParams: { needAnimation: false } };
+      ctx.startAbility(want, options).catch((e: BusinessError): void => {
+        hilog.warn(DOMAIN, TAG, '拉起实时操控窗口失败：%{public}s', e.message ?? String(e));
       });
     } catch (e) {
-      hilog.warn(DOMAIN, TAG, '拉起自绘悬浮球异常（回退系统球）：%{public}s',
+      hilog.warn(DOMAIN, TAG, '拉起实时操控窗口异常：%{public}s',
         (e as BusinessError).message ?? String(e));
     }
   }

@@ -42,10 +42,19 @@ interface CompanionStatus {
   code?: string;
   message?: string;
   updatedAt?: number;
+  realtime?: boolean;
+  paused?: boolean;
+  streamId?: string;
+  early?: string;
+  revision?: number;
 }
 
 interface CompanionControlBody {
   action: string;
+  enabled?: boolean;
+  streamId?: string;
+  utterance?: number;
+  seq?: number;
   mode?: string;
   text?: string;
 }
@@ -83,6 +92,15 @@ class OverlaySpeechEvents implements SystemSpeechEvents {
 struct CompanionOverlay {
   @State private mode: string = 'dry-run';
   @State private armed: boolean = false;
+  @State private realtime: boolean = false;
+  @State private paused: boolean = false;
+  @State private early: string = '';
+  private streamId: string = '';
+  private revision: number = 0;
+  private lastStatusAt: number = 0;
+  private speechStart: Promise<boolean> | null = null;
+  private partialSeq: number = 0;
+  private finishing: boolean = false;
   @State private phase: string = 'idle';
   @State private userText: string = '';
   @State private reply: string = '';
@@ -278,6 +296,16 @@ struct CompanionOverlay {
 
   private async postControl(action: string, mode: string = '', text: string = ''): Promise<CompanionStatus | null> {
     const body: CompanionControlBody = { action: action };
+    if (action === 'realtime') {
+      body.enabled = !this.realtime;
+    }
+    if (this.realtime && (action === 'speech-start' || action === 'partial' || action === 'speech-end' || action === 'ask')) {
+      body.streamId = this.streamId;
+      body.utterance = this.talkGeneration;
+      if (action === 'partial') {
+        body.seq = ++this.partialSeq;
+      }
+    }
     if (mode.length > 0) {
       body.mode = mode;
     }
@@ -285,6 +313,58 @@ struct CompanionOverlay {
       body.text = text;
     }
     return this.httpJson('/dshm-companion/control', http.RequestMethod.POST, JSON.stringify(body));
+  }
+
+  private async toggleRealtime(): Promise<void> {
+    if (!this.armed || this.busy || this.closed) {
+      return;
+    }
+    this.busy = true;
+    this.cancelAutoListen();
+    this.cancelRecording();
+    try {
+      const status: CompanionStatus | null = await this.postControl('realtime');
+      if (status?.ok === true && !this.closed) {
+        this.applyStatus(status);
+      } else {
+        this.setLocalError('实时模式切换失败');
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  // VAD 直接通知宿主。首段文字可补缺失的 VAD，后续文本按序号合并，最终指令只等开始回执。
+  private beginSpeech(): void {
+    if (!this.realtime || this.speechStart !== null || this.closed) {
+      return;
+    }
+    const generation: number = this.talkGeneration;
+    this.speechStart = this.postControl('speech-start').then((s: CompanionStatus | null): boolean => {
+      if (generation !== this.talkGeneration || this.closed) {
+        return false;
+      }
+      if (s?.ok !== true) {
+        this.setLocalError('未收到暂停回执，已请求停止');
+        void this.stopTurn();
+        return false;
+      }
+      this.applyStatus(s);
+      return true;
+    });
+  }
+
+  private async sendPartial(text: string, generation: number): Promise<void> {
+    this.beginSpeech();
+    if (await this.speechStart && generation === this.talkGeneration && !this.closed && !this.finishing) {
+      await this.postControl('partial', '', text);
+    }
+  }
+
+  private async endEmptySpeech(generation: number): Promise<void> {
+    if (await this.speechStart && generation === this.talkGeneration && !this.closed) {
+      await this.postControl('speech-end');
+    }
   }
 
   private async tick(): Promise<void> {
@@ -299,6 +379,9 @@ struct CompanionOverlay {
       }
       if (status === null) {
         this.connected = false;
+        if (this.realtime) {
+          this.cancelRecording();
+        }
         this.localError = '';
         this.hostError = '未连接宿主';
         this.errorText = this.hostError;
@@ -324,7 +407,23 @@ struct CompanionOverlay {
   }
 
   private applyStatus(status: CompanionStatus): void {
+    // 宿主重启后版本从零开始，不能只按版本丢弃新进程的状态。
+    if (status.ok === false && status.updatedAt === undefined) {
+      this.setLocalError(status.message ?? '当前语音已失效，请重新说话');
+      return;
+    }
+    const timestamp: number = status.updatedAt ?? 0;
+    const revision: number = status.revision ?? 0;
+    if (timestamp < this.lastStatusAt || (timestamp === this.lastStatusAt && revision < this.revision)) {
+      return;
+    }
+    this.lastStatusAt = timestamp;
+    this.revision = revision;
     const previousPhase: string = this.phase;
+    this.realtime = status.realtime === true;
+    this.streamId = status.streamId ?? '';
+    this.paused = status.paused === true;
+    this.early = status.early ?? '';
     if (typeof status.mode === 'string' && MODE_KEYS.indexOf(status.mode) >= 0) {
       this.mode = status.mode;
     }
@@ -352,7 +451,16 @@ struct CompanionOverlay {
     } else {
       this.errorText = '';
     }
-    if (this.armed && this.phase === 'done' && !this.busy) {
+    if (this.realtime && this.armed && !this.busy && !this.finishing) {
+      if (this.paused || this.phase === 'thinking') {
+        if (!this.listening && !this.starting && this.localError.length === 0) {
+          this.scheduleAutoListen(AUTO_LISTEN_DELAY_MS);
+        }
+        return;
+      }
+    }
+    if (this.armed && this.phase === 'done' && !this.busy && !this.finishing &&
+      !(this.realtime && this.listening && this.speechHeard)) {
       if (reply.length > 0 && reply !== this.lastSpokenReply) {
         this.lastSpokenReply = reply;
         const started: boolean = this.speak(reply);
@@ -458,14 +566,16 @@ struct CompanionOverlay {
       if (this.closed || !this.connected || !this.armed) {
         return;
       }
-      if (this.listening || this.starting || this.busy || this.voiceBusy || this.phase === 'thinking') {
+      if (this.listening || this.starting || this.busy || this.voiceBusy || this.finishing) {
         return;
       }
       if (this.speaking || this.waitingSpeechEnd) {
         return;
       }
       if (this.phase !== 'done') {
-        return;
+        if (!this.realtime || (this.phase !== 'thinking' && !this.paused)) {
+          return;
+        }
       }
       void this.startTalk();
     }, delayMs);
@@ -552,6 +662,9 @@ struct CompanionOverlay {
       return;
     }
     this.opacityOpen = false;
+    if (this.realtime && mode !== this.mode) {
+      this.cancelRecording();
+    }
     this.busy = true;
     try {
       this.lastArmAttemptAt = Date.now();
@@ -583,7 +696,7 @@ struct CompanionOverlay {
   }
 
   private toggleTalk(): void {
-    if (this.busy || this.starting || this.voiceBusy) {
+    if (this.busy || this.starting || this.voiceBusy || this.finishing) {
       return;
     }
     this.opacityOpen = false;
@@ -601,7 +714,7 @@ struct CompanionOverlay {
       void this.startTalk();
       return;
     }
-    if (this.phase === 'thinking') {
+    if (this.phase === 'thinking' && !this.realtime) {
       this.setLocalError('上一轮还在执行，请先点停止');
       return;
     }
@@ -609,7 +722,7 @@ struct CompanionOverlay {
   }
 
   private async startTalk(): Promise<void> {
-    if (this.closed || this.listening || this.starting) {
+    if (this.closed || this.listening || this.starting || this.finishing) {
       return;
     }
     this.cancelAutoListen();
@@ -624,6 +737,8 @@ struct CompanionOverlay {
     this.speechHeard = false;
     this.lastVoiceAt = 0;
     this.cancelAutoFinish();
+    this.speechStart = null;
+    this.partialSeq = 0;
     const generation: number = ++this.talkGeneration;
     try {
       if (this.origin().length === 0) {
@@ -655,16 +770,19 @@ struct CompanionOverlay {
       forceReleaseSystemSpeech();
       const events: SystemSpeechEvents = new OverlaySpeechEvents(
         (live: string, text: string): void => {
-          if (this.closed) {
+          if (this.closed || generation !== this.talkGeneration) {
             return;
           }
           if (live.length > 0 || text.length > 0) {
             this.speechHeard = true;
           }
           this.liveText = live.length > 0 ? live : text;
+          if (this.realtime && !this.finishing && text.length > 0) {
+            void this.sendPartial(text, generation);
+          }
         },
         (state: string, detail: string): void => {
-          if (this.closed) {
+          if (this.closed || generation !== this.talkGeneration || this.finishing) {
             return;
           }
           /*
@@ -672,7 +790,8 @@ struct CompanionOverlay {
            * 原生听写就是说完自动结束，这里不再要求用户再点一次发送。
            */
           if (state === 'onEvent') {
-            if (detail.indexOf('code=1') === 0) {
+            if (detail.indexOf('code=1 ') === 0) {
+              this.beginSpeech();
               this.speechHeard = true;
               this.lastVoiceAt = Date.now();
             } else if (detail.indexOf('code=3') === 0 && this.speechHeard) {
@@ -821,6 +940,20 @@ struct CompanionOverlay {
       return;
     }
     const generation: number = this.talkGeneration;
+    this.finishing = true;
+    try {
+      await this.collectSpeech(generation);
+    } finally {
+      if (generation === this.talkGeneration) {
+        this.finishing = false;
+        if (this.realtime && (this.phase === 'thinking' || this.paused) && this.localError.length === 0) {
+          this.scheduleAutoListen(AUTO_LISTEN_DELAY_MS);
+        }
+      }
+    }
+  }
+
+  private async collectSpeech(generation: number): Promise<void> {
     const heard: boolean = this.speechHeard;
     this.listening = false;
     this.cancelAutoFinish();
@@ -836,13 +969,12 @@ struct CompanionOverlay {
       } catch (_e) { /* ignore */ }
       await this.releaseCapturer(cap);
     }
+    if (generation !== this.talkGeneration) {
+      return;
+    }
     const recognizer: SystemSpeechRecognizer | undefined = this.recognizer;
     this.recognizer = undefined;
     if (recognizer === undefined || this.closed) {
-      return;
-    }
-    if (generation !== this.talkGeneration) {
-      recognizer.cancel();
       return;
     }
     if (!heard) {
@@ -861,7 +993,10 @@ struct CompanionOverlay {
       text = await recognizer.finish(8000);
     } catch (e) {
       const err = e as BusinessError;
-      this.setLocalError('识别失败：' + (err.message ?? String(e)));
+      if (generation === this.talkGeneration && !this.closed) {
+        this.setLocalError('识别失败：' + (err.message ?? String(e)));
+        await this.endEmptySpeech(generation);
+      }
       recognizer.release();
       return;
     }
@@ -872,13 +1007,20 @@ struct CompanionOverlay {
     }
     this.liveText = clean;
     if (clean.length === 0) {
-      /* 空识别不推给 Agent，回到待命。 */
+      await this.endEmptySpeech(generation);
+      /* 空识别不推给 Agent，已暂停的任务等待明确的“继续”。 */
       if (this.armed && !this.closed) {
         this.scheduleAutoListen(AUTO_LISTEN_DELAY_MS);
       } else {
         this.setLocalError('没有识别到语音，请再试一次');
       }
       return;
+    }
+    if (this.realtime) {
+      this.beginSpeech();
+      if (!(await this.speechStart) || generation !== this.talkGeneration || this.closed) {
+        return;
+      }
     }
     const pending: Promise<void> = this.sendAsk(clean);
     this.pendingAsk = pending;
@@ -901,11 +1043,12 @@ struct CompanionOverlay {
     this.speaking = false;
     /* 新一轮回复可能与上一轮文案相同，清空去重键保证仍会朗读。 */
     this.lastSpokenReply = '';
+    const generation: number = this.talkGeneration;
     this.busy = true;
     this.clearErrors();
     try {
       const status: CompanionStatus | null = await this.postControl('ask', this.mode, text);
-      if (this.closed) {
+      if (this.closed || generation !== this.talkGeneration) {
         return;
       }
       if (status === null) {
@@ -930,7 +1073,9 @@ struct CompanionOverlay {
     this.cancelRecording();
     this.readAloud.stop();
     const status: CompanionStatus | null = await this.postControl('stop');
-    if (status !== null && !this.closed) {
+    if (!this.closed && status?.ok !== true) {
+      this.setLocalError('未收到停止回执，请确认设备状态');
+    } else if (status !== null && !this.closed) {
       this.connected = true;
       this.applyStatus(status);
     }
@@ -938,6 +1083,8 @@ struct CompanionOverlay {
 
   private cancelRecording(): void {
     this.talkGeneration++;
+    this.finishing = false;
+    this.speechStart = null;
     this.listening = false;
     this.starting = false;
     this.speechHeard = false;
@@ -988,7 +1135,7 @@ struct CompanionOverlay {
     this.readAloud.stop();
     /* 正在发送的 ask 先等它落地，再发 close，避免乱序重武装。 */
     const pending: Promise<void> | null = this.pendingAsk;
-    if (pending !== null) {
+    if (pending !== null && !this.realtime) {
       try {
         await pending;
       } catch (_e) { /* ignore */ }
@@ -1081,6 +1228,12 @@ struct CompanionOverlay {
     if (this.speaking || this.waitingSpeechEnd) {
       return '正在播报';
     }
+    if (this.realtime && this.paused) {
+      return '操作已暂停';
+    }
+    if (this.realtime && this.listening && this.phase === 'thinking') {
+      return '执行中，可插话';
+    }
     if (this.listening) {
       return '正在聆听';
     }
@@ -1119,6 +1272,15 @@ struct CompanionOverlay {
     if (this.errorText.length > 0) {
       return this.errorText;
     }
+    if (this.realtime && this.early.length > 0) {
+      return this.early;
+    }
+    if (this.realtime && this.paused) {
+      return '操作已暂停，可以纠正指令、说“继续”或“停止”。';
+    }
+    if (this.realtime && this.phase === 'thinking') {
+      return this.reply.length > 0 ? this.reply : '正在执行，可以直接说话打断。';
+    }
     if (this.listening) {
       return this.liveText.length > 0 ? this.liveText : '请说话，说完会自动发送（也可点击提前结束）…';
     }
@@ -1133,6 +1295,9 @@ struct CompanionOverlay {
     }
     if (this.reply.length > 0) {
       return this.reply;
+    }
+    if (this.realtime) {
+      return this.mode === 'drive' ? '执行时可插话，明确指定的应用可能在说完前启动。' : '实时伴随已开启，当前只观察屏幕。';
     }
     return '切换到「引导」获取分步提示，或切到「执行」让它代你操作。';
   }
@@ -1186,6 +1351,19 @@ struct CompanionOverlay {
             CompanionWindowHolder.endMove();
           })
       )
+
+      Text('实时')
+        .fontSize(Fs.CAPTION)
+        .fontWeight(this.realtime ? 600 : 400)
+        .fontColor(this.realtime ? HarmonyColor.ON_BRAND_TEXT : HarmonyColor.TEXT_SECONDARY)
+        .height(26)
+        .padding({ left: Sp.S, right: Sp.S })
+        .borderRadius(Radius.M)
+        .backgroundColor(this.realtime ? HarmonyColor.BRAND : HarmonyColor.SURFACE_TERTIARY)
+        .accessibilityText(this.realtime ? '关闭实时伴随' : '开启实时伴随，执行时可插话，允许提前启动明确指定的应用')
+        .onClick((): void => {
+          void this.toggleRealtime();
+        })
 
       Text('透明 ' + this.opacityPercent.toString() + '%')
         .fontSize(Fs.CAPTION)
@@ -1391,7 +1569,7 @@ struct CompanionOverlay {
       .justifyContent(FlexAlign.Center)
       .borderRadius(Radius.L)
       .backgroundColor(this.talkColor())
-      .opacity(this.busy || this.starting || this.phase === 'thinking' || this.voiceBusy ? 0.55 : 1)
+      .opacity(this.busy || this.starting || (!this.realtime && this.phase === 'thinking') || this.voiceBusy ? 0.55 : 1)
       .systemMaterial(this.primaryMaterial)
       .onClick((): void => {
         this.toggleTalk();
@@ -1410,9 +1588,9 @@ struct CompanionOverlay {
       .justifyContent(FlexAlign.Center)
       .borderRadius(Radius.L)
       .backgroundColor(HarmonyColor.SURFACE_TERTIARY)
-      .opacity(this.listening || this.phase === 'thinking' ? 1 : 0.45)
+      .opacity(this.listening || this.phase === 'thinking' || this.paused || this.busy || this.starting || this.finishing ? 1 : 0.45)
       .onClick((): void => {
-        if (this.listening || this.phase === 'thinking') {
+        if (this.listening || this.phase === 'thinking' || this.paused || this.busy || this.starting || this.finishing) {
           void this.stopTurn();
         }
       })

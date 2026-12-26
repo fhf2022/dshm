@@ -279,7 +279,8 @@ function evaluate(f) {
   need(f.main.includes("const companion = require('./dshm-companion.cjs');"), 'A1 main.js 未 require dshm-companion.cjs');
   need(/companion\.registerCompanion\(ctx,\s*\{[\s\S]{0,200}?workspace:\s*WORKSPACE_DIR/.test(f.main), 'A2 main.js 未注册伴随服务/未传工作区');
   need(/companionGate:\s*companionBridge/.test(f.main), 'A3 main.js 未把 companionGate 交给 CUA');
-  need(f.cua.includes('opts.companionGate') && f.cua.indexOf('companionGate(toolName)') < f.cua.indexOf('const result = await executeTool(toolName, args);'),
+  const gate = f.cua.indexOf('opts.companionGate(toolName, args)');
+  need(gate >= 0 && gate < f.cua.indexOf('const result = await executeTool(toolName, args);'),
     'A4 CUA 门禁必须位于 executeTool 之前');
   need(f.host.includes("path: '/dshm-companion/status'") && f.host.includes("path: '/dshm-companion/control'"), 'A5 伴随路由缺失');
   need(f.host.includes("code: 'companion_readonly'"), 'A6 只读拦截错误码缺失');
@@ -388,7 +389,7 @@ if (SELF_TEST) {
   const mutations = [
     ['M1 CUA 丢掉 companionGate 接线', (f) => ({ ...f, main: f.main.replace('companionGate: companionBridge', 'companionGate: undefined') })],
     ['M2 CUA 门禁挪到 executeTool 之后', (f) => ({ ...f, cua: f.cua.replace(
-      "const companionGate = typeof opts.companionGate === 'function' ? opts.companionGate(toolName) : null;",
+      "const companionGate = typeof opts.companionGate === 'function' ? opts.companionGate(toolName, args) : null;",
       "const companionGate = null;") })],
     ['M3 resfile 清单漏伴随模块', (f) => ({ ...f, place: f.place.replace("FILES.push('dshm-companion.cjs');", '') })],
     ['M4 模块漏声明 CompanionAbility', (f) => ({ ...f, moduleEntry: f.moduleEntry.replace('"name": "CompanionAbility"', '"name": "RemovedAbility"') })],

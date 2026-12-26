@@ -22,6 +22,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { createInteraction } = require('./dshm-interaction.cjs');
 
 const MODES = ['dry-run', 'guide', 'drive'];
 const MODE_LABELS = { 'dry-run': '预览', guide: '引导', drive: '执行' };
@@ -55,9 +56,12 @@ function companionSupported(env = process.env) {
  * dry-run / guide 的宿主层硬门禁：返回 null 表示放行，否则返回拦截原因。
  * 注意这里采用「白名单放行观察工具」而不是黑名单拦写操作，新增的写工具默认也会被拦住。
  */
-function gateDecision(mode, armed, toolName) {
+function gateDecision(mode, armed, toolName, args) {
   if (armed !== true || mode === 'drive') return null;
-  if (READONLY_TOOLS.has(toolName)) return null;
+  // get_state 传应用引用会进入 launch，即使 include_screenshot 为 false。
+  const launches = toolName === 'computer_get_state' && args &&
+    ['app_ref', 'app', 'app_id', 'target_app', 'bundle_id'].some(key => args[key] != null);
+  if (!launches && READONLY_TOOLS.has(toolName)) return null;
   const label = MODE_LABELS[mode] || mode || '只读';
   return {
     code: 'companion_readonly',
@@ -167,6 +171,8 @@ function registerCompanion(ctx, options) {
     error: '',
     updatedAt: Date.now(),
   };
+  const interaction = createInteraction(ctx, state);
+  let currentPrompt = null;
   let lastSeenAt = 0;
   let interval = null;
 
@@ -206,6 +212,7 @@ function registerCompanion(ctx, options) {
   const snapshot = () => ({
     ok: true,
     supported,
+    ...interaction.snapshot(),
     armed: state.armed,
     mode: state.mode,
     modeLabel: MODE_LABELS[state.mode] || state.mode,
@@ -219,17 +226,26 @@ function registerCompanion(ctx, options) {
 
   function cancelActive(reason) {
     const sessionId = state.sessionId;
+    state.sessionId = '';
+    interaction.retire(sessionId);
+    currentPrompt?.abort();
+    currentPrompt = null;
+    if (state.phase === 'thinking') state.phase = 'stopped';
+    state.updatedAt = Date.now();
     const sc = controller();
-    if (sessionId.length === 0) return;
-    if (sc && typeof sc.cancel === 'function') {
-      try { sc.cancel({ sessionId }); } catch (error) {
-        diag(`语音伴随：取消会话失败（${reason || 'stop'}）：${String(error && error.message ? error.message : error)}`);
-      }
-    }
+    if (!sessionId || !sc?.cancel) return;
+    const failed = () => diag('语音伴随：取消会话失败 ' + reason);
+    try { Promise.resolve(sc.cancel({ sessionId })).catch(failed); } catch { failed(); }
+  }
+
+  function stop(reason, disable = false) {
+    interaction.reset(reason, disable);
+    cancelActive(reason);
+    if (reason === 'stop' || reason === 'voice-stop') state.phase = 'stopped';
   }
 
   function disarm(reason) {
-    cancelActive(reason);
+    stop(reason, true);
     state.armed = false;
     state.sessionId = '';
     state.phase = 'idle';
@@ -242,6 +258,10 @@ function registerCompanion(ctx, options) {
 
   function applyMode(mode) {
     if (!MODES.includes(mode)) return false;
+    if (state.armed && mode !== state.mode) {
+      if (interaction.active || state.phase === 'thinking') stop('mode');
+      else interaction.invalidate('mode');
+    }
     state.mode = mode;
     state.armed = true;
     lastSeenAt = Date.now();
@@ -258,6 +278,7 @@ function registerCompanion(ctx, options) {
       if (sid.length === 0) return;
       try {
         if (state.sessionId.length === 0 || sid !== state.sessionId) return;
+        interaction.event(event);
         if (event.type === 'assistant/message') {
           const text = extractAssistantText(event);
           if (text.length > 0) {
@@ -295,7 +316,7 @@ function registerCompanion(ctx, options) {
     diag('语音伴随：订阅会话事件失败 ' + String(error && error.message ? error.message : error));
   }
 
-  async function ask(text, mode) {
+  async function ask(text, mode, previous = '') {
     const sc = controller();
     if (!sc || typeof sc.create !== 'function' || typeof sc.prompt !== 'function') {
       const error = new Error('会话服务尚未就绪，请稍后重试');
@@ -307,37 +328,39 @@ function registerCompanion(ctx, options) {
       error.code = 'busy';
       throw error;
     }
-    if (!state.sessionId) {
-      const created = await sc.create({ cwd: workspace });
-      const id = created && typeof created.sessionId === 'string' ? created.sessionId : '';
-      if (id.length === 0) {
-        const error = new Error('创建伴随会话失败');
-        error.code = 'session_create_failed';
-        throw error;
-      }
-      state.sessionId = id;
-    }
-    if (mode !== undefined && !applyMode(mode)) {
-      const error = new Error('未知的伴随模式');
-      error.code = 'bad_mode';
-      throw error;
-    }
+    if (mode !== undefined && !applyMode(mode)) throw new Error('未知的伴随模式');
     state.armed = true;
     lastSeenAt = Date.now();
+    const prompt = new AbortController();
+    currentPrompt = prompt;
     state.userText = truncate(text, MAX_ASK_CHARS);
     state.reply = '';
     state.error = '';
     state.phase = 'thinking';
     state.updatedAt = Date.now();
-    const request = {
-      requestId: `companion-${randomUUID()}`,
-      sessionId: state.sessionId,
-      mode: 'queue',
-      content: [{ type: 'text', text: buildPrompt(text, state.mode) }],
-    };
     try {
-      await sc.prompt(request, new AbortController().signal);
+      if (!state.sessionId) {
+        const created = await sc.create({ cwd: workspace });
+        const id = created?.sessionId;
+        if (typeof id !== 'string' || !id) throw new Error('创建伴随会话失败');
+        if (prompt.signal.aborted) { interaction.retire(id); return; }
+        state.sessionId = id;
+      }
+      // 同一条语音已启动应用时，先等桥返回，避免主会话再次发起启动。
+      if (interaction.pendingEarly) await interaction.pendingEarly;
+      if (prompt.signal.aborted) return;
+      const extra = interaction.active && state.mode === 'drive' ? '\n' + interaction.prompt() : '';
+      const request = {
+        requestId: `companion-${randomUUID()}`,
+        sessionId: state.sessionId,
+        mode: 'queue',
+        content: [{ type: 'text', text: previous + buildPrompt(text, state.mode) + extra }],
+      };
+      await sc.prompt(request, prompt.signal);
+      // DSH 只在接收 prompt 时检查 signal。若在其异步入队过程中停止，再撤销一次已入队的旧请求。
+      if (prompt.signal.aborted && sc.cancel) await sc.cancel({ sessionId: request.sessionId });
     } catch (error) {
+      if (prompt.signal.aborted || currentPrompt !== prompt) return;
       state.phase = 'error';
       state.error = truncate(error instanceof Error ? error.message : String(error), 500);
       state.updatedAt = Date.now();
@@ -345,7 +368,7 @@ function registerCompanion(ctx, options) {
     }
   }
 
-  const toolGate = (toolName) => gateDecision(state.mode, state.armed, toolName);
+  const toolGate = (toolName, args) => gateDecision(state.mode, state.armed, toolName, args);
 
   if (!supported) {
     diag(`语音伴随：当前形态不支持（form=${process.env.DSHM_DEVICE_FORM || ''} module=${process.env.DSHM_ENTRY_MODULE || ''} pc=${process.env.DSHM_PC_MODE || ''}），跳过路由注册`);
@@ -394,6 +417,24 @@ function registerCompanion(ctx, options) {
             sendJson(response, 200, snapshot());
             return;
           }
+          if (action === 'realtime') {
+            if (!state.armed || typeof body.enabled !== 'boolean') {
+              sendJson(response, 400, { ok: false, code: 'not_armed' }); return;
+            }
+            if (body.enabled !== interaction.active) {
+              stop('realtime', true);
+              if (body.enabled) interaction.enable();
+            }
+            sendJson(response, 200, snapshot()); return;
+          }
+          if (action === 'speech-start' || action === 'partial' || action === 'speech-end') {
+            const accepted = action === 'speech-start' ? interaction.start(body)
+              : action === 'partial' ? (typeof body.text === 'string' && body.text.length <= MAX_ASK_CHARS && interaction.partial(body))
+              : interaction.finish({ ...body, text: '' }) !== 'stale';
+            if (accepted) state.updatedAt = Date.now();
+            sendJson(response, accepted ? 200 : 409, accepted ? snapshot() : { ok: false, code: 'stale_speech' });
+            return;
+          }
           if (action === 'ask') {
             const text = typeof body.text === 'string' ? body.text.trim() : '';
             if (text.length === 0) { sendJson(response, 400, { ok: false, code: 'empty_text', message: '没有识别到语音内容' }); return; }
@@ -402,7 +443,27 @@ function registerCompanion(ctx, options) {
               sendJson(response, 400, { ok: false, code: 'bad_mode', message: '未知的伴随模式' }); return;
             }
             try {
-              await ask(text, body.mode);
+              let previous = '';
+              if (interaction.active || body.streamId) {
+                if (body.mode !== state.mode || !interaction.active) {
+                  sendJson(response, 409, { ok: false, code: 'stale_speech' }); return;
+                }
+                const kind = interaction.finish(body);
+                if (kind === 'stale') { sendJson(response, 409, { ok: false, code: 'stale_speech' }); return; }
+                if (kind !== 'ask') {
+                  if (kind === 'stop') stop('voice-stop');
+                  if (kind === 'progress') state.reply = interaction.progress || (state.phase === 'thinking' ? '正在分析画面' : '当前没有执行中的操作');
+                  state.updatedAt = Date.now();
+                  sendJson(response, 200, snapshot()); return;
+                }
+                if (state.phase === 'thinking') {
+                  previous = '上一条指令（仅作背景，已中止）：' + truncate(state.userText, 600)
+                    + '\n最近操作：' + (interaction.progress || '暂无确认结果') + '。以新指令为准，先重新观察，禁止重放旧动作。\n';
+                  cancelActive('correction');
+                }
+                interaction.record('');
+              }
+              await ask(text, body.mode, previous);
               sendJson(response, 200, snapshot());
             } catch (error) {
               const code = typeof error?.code === 'string' && error.code.length > 0 ? error.code : 'prompt_failed';
@@ -413,8 +474,7 @@ function registerCompanion(ctx, options) {
             return;
           }
           if (action === 'stop') {
-            cancelActive('stop');
-            if (state.phase === 'thinking') state.phase = 'stopped';
+            stop('stop');
             state.updatedAt = Date.now();
             sendJson(response, 200, snapshot());
             return;
@@ -447,6 +507,7 @@ function registerCompanion(ctx, options) {
   return {
     supported,
     toolGate,
+    interaction,
     status: snapshot,
     close: () => disarm('host-close'),
     dispose: () => { if (interval) { clearInterval(interval); interval = null; } disarm('dispose'); },

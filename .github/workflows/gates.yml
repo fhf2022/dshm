@@ -255,6 +255,20 @@ jobs:
         if: ${{ !cancelled() }}
         run: node tools/check-companion.mjs && node tools/check-companion.mjs --self-test
 
+      - name: 门禁 · check-interaction（实时伴随的取消、条件动作与并发互斥）
+        if: ${{ !cancelled() }}
+        run: |
+          node tools/check-interaction.mjs
+          node tools/check-device-fast.mjs
+          node tools/check-device-local.mjs
+          node tools/check-device-observe.mjs
+          node tools/check-device-cadence.mjs
+          node tools/check-device-voice.mjs
+          node tools/check-voice-round.mjs
+          node tools/check-realtime-footer.mjs
+          node tools/check-hdc-session.mjs
+          node tools/check-device-inspector.mjs
+
       # 2026-12-23 耳机语音：/dshm-headset 路由、三端桥、设备与连接卡片、后台模式声明。
       - name: 门禁 · check-headset-voice（耳机语音助手门禁与接线）
         if: ${{ !cancelled() }}

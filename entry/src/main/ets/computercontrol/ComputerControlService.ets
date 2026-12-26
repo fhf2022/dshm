@@ -45,6 +45,9 @@ const RECORD_FPS_MAX: number = 5;
 const RECORD_MAX_FRAMES_DEFAULT: number = 300;
 const CMD_PREFIX: string = 'cmd-';
 const ACK_PREFIX: string = 'ack-';
+const CANCEL_PREFIX: string = 'cancel-';
+const CANCELLED: number = 999997;
+const RELEASE_FAILED: number = 999998;
 // 桥轮询间隔：注入延迟上限（Node 侧 10ms 轮询 ack，先把等待压到 ~25ms 量级）。
 const POLL_INTERVAL_MS: number = 15;
 // 权限轮询间隔：设置页门控的状态回流上限（impl-04 全盘文件同款常驻轮询范式）。
@@ -136,6 +139,7 @@ interface ShotResult {
   display_width?: number;
   display_height?: number;
   mime_type?: string;
+  digest?: ScreenDigestResult;
   provider: string;
 }
 
@@ -378,6 +382,9 @@ export class ComputerControlService {
   }
 
   private bridgeDir: string = '';
+  private cancelPath: string = '';
+  private heldButtons: Set<Button> = new Set<Button>();
+  private heldKeys: Set<KeyCode> = new Set<KeyCode>();
   private lastShotWidth: number = 0;
   private lastShotHeight: number = 0;
   private lastDisplayWidth: number = 0;
@@ -528,19 +535,38 @@ export class ComputerControlService {
       this.unlinkQuietly(cmdPath);
       return;
     }
+    if (!command.id || cmdName !== `${CMD_PREFIX}${command.id}.json`) {
+      this.unlinkQuietly(cmdPath);
+      return;
+    }
     let shouldExit = false;
+    const input = command.type === 'exec' || command.type === 'launch';
+    this.cancelPath = input ? `${this.bridgeDir}/${CANCEL_PREFIX}${command.id}.json` : '';
     try {
+      this.checkCancellation();
       const data = await this.dispatch(command);
+      this.checkCancellation();
       this.writeAck(command.id ?? '', true, data);
       shouldExit = command.type === 'shutdown';
     } catch (err) {
-      const error = err as Error;
+      let error = err as Error;
+      if (input) {
+        try {
+          await this.releaseHeld();
+        } catch (releaseError) {
+          error = releaseError as Error;
+        }
+      }
       const detail: BridgeAckError = {
         message: `${error.message ?? JSON.stringify(err)}`.trim(),
         code: this.errorCodeOf(error),
       };
       this.writeAck(command.id ?? '', false, detail);
     } finally {
+      if (this.cancelPath.length > 0) {
+        this.unlinkQuietly(this.cancelPath);
+        this.cancelPath = '';
+      }
       this.unlinkQuietly(cmdPath);
     }
     if (shouldExit) {
@@ -584,6 +610,7 @@ export class ComputerControlService {
       return await this.launchApp(command.args);
     }
     if (command.type === 'shutdown') {
+      await this.releaseHeld();
       // 退出由 consumeNextCommand 在 ack 落盘后统一收尾，避免先删桥目录导致 ack 写不出去。
       const result: ExecResult = { done: true };
       return result;
@@ -594,8 +621,8 @@ export class ComputerControlService {
     const ops = (command.args?.['ops'] as Object[] | undefined) ?? [];
     const displayId = this.targetDisplayId(command.args?.['displayId']);
     const coordSpace = command.args?.['coordSpace'];
-    let shouldShutdown = false;
     for (const rawOp of ops) {
+      this.checkCancellation();
       let op = rawOp as ControlOp;
       // 截图为 1280 宽时，模型坐标是图片坐标；注入前按最近一次截图比例还原到显示坐标。
       if (coordSpace === 'image' && this.lastShotWidth > 0 && this.lastDisplayWidth > 0 &&
@@ -751,6 +778,7 @@ export class ComputerControlService {
 
   // displayId 缺省时保持原路径（不传 StartOptions），避免真实屏拉起语义被改写。
   private async startAbilityOn(ctx: common.Context, want: Want, displayId?: number): Promise<void> {
+    this.checkCancellation();
     const uiCtx = ctx as common.UIAbilityContext;
     if (displayId === undefined) {
       await uiCtx.startAbility(want);
@@ -948,6 +976,9 @@ export class ComputerControlService {
       const sourceInfo = await pixelMap.getImageInfo();
       const displayWidth = sourceInfo.size.width;
       const displayHeight = sourceInfo.size.height;
+      // 实时模式把摘要和图像绑定到同一次采集。必须在缩放 PixelMap 前计算。
+      const digest: ScreenDigestResult | undefined = args?.['digest'] === true
+        ? await this.digestPixels(pixelMap, displayWidth, displayHeight, undefined) : undefined;
       if (displayWidth > SCREENSHOT_MAX_WIDTH) {
         const shotScale = SCREENSHOT_MAX_WIDTH / displayWidth;
         await pixelMap.scale(shotScale, shotScale);
@@ -984,6 +1015,7 @@ export class ComputerControlService {
         display_height: displayHeight,
         mime_type: mimeType,
         provider: 'arkts-screenshot',
+        digest: digest,
       };
       if (this.status.capture !== 'ready') {
         this.status.capture = 'ready';
@@ -1074,6 +1106,46 @@ export class ComputerControlService {
    * 避免时钟跳秒、光标闪烁把整屏 hash 打成假变化。
    * region = { x, y, width, height } 或 { left, top, right, bottom }；越界自动裁剪。
    */
+  private async digestPixels(pixelMap: image.PixelMap, width: number, height: number,
+    rawRegion: Object | undefined): Promise<ScreenDigestResult> {
+    const byteCount: number = pixelMap.getPixelBytesNumber();
+    const buffer: ArrayBuffer = new ArrayBuffer(byteCount);
+    await pixelMap.readPixelsToBuffer(buffer);
+    const bytes: Uint8Array = new Uint8Array(buffer);
+    const rowBytes: number = height > 0 ? Math.floor(byteCount / height) : width * 4;
+    const region = this.digestRegionOf(rawRegion, width, height);
+    let h1: number = 0x811c9dc5;
+    let h2: number = 0x9e3779b9;
+    let sampled: number = 0;
+    for (let y: number = region.top; y < region.bottom; y++) {
+      const rowStart: number = y * rowBytes + region.left * 4;
+      const rowEnd: number = y * rowBytes + region.right * 4;
+      for (let i: number = rowStart; i + 2 < rowEnd && i + 2 < bytes.length; i += 4) {
+        h1 = Math.imul(h1 ^ bytes[i], 16777619) >>> 0;
+        h1 = Math.imul(h1 ^ bytes[i + 1], 16777619) >>> 0;
+        h1 = Math.imul(h1 ^ bytes[i + 2], 16777619) >>> 0;
+        h2 = Math.imul(h2 ^ bytes[i + 2], 16777619) >>> 0;
+        h2 = Math.imul(h2 ^ bytes[i + 1], 16777619) >>> 0;
+        h2 = Math.imul(h2 ^ bytes[i], 16777619) >>> 0;
+        sampled += 1;
+      }
+    }
+    const result: ScreenDigestResult = {
+      hash: this.hex32(h1) + this.hex32(h2),
+      width: width,
+      height: height,
+      bytes: byteCount,
+      display_width: width,
+      display_height: height,
+      region_left: region.left,
+      region_top: region.top,
+      region_right: region.right,
+      region_bottom: region.bottom,
+      sampled_pixels: sampled,
+    };
+    return result;
+  }
+
   private async screenDigest(args: Record<string, Object> | undefined): Promise<Object> {
     const displayArg = args?.['displayId'];
     const displayId = typeof displayArg === 'number' ? displayArg : 0;
@@ -1084,42 +1156,7 @@ export class ComputerControlService {
       const info = await pixelMap.getImageInfo();
       const width: number = info.size.width;
       const height: number = info.size.height;
-      const byteCount: number = pixelMap.getPixelBytesNumber();
-      const buffer: ArrayBuffer = new ArrayBuffer(byteCount);
-      await pixelMap.readPixelsToBuffer(buffer);
-      const bytes: Uint8Array = new Uint8Array(buffer);
-      const rowBytes: number = height > 0 ? Math.floor(byteCount / height) : width * 4;
-      const region = this.digestRegionOf(args?.['region'], width, height);
-      let h1: number = 0x811c9dc5;
-      let h2: number = 0x9e3779b9;
-      let sampled: number = 0;
-      for (let y: number = region.top; y < region.bottom; y++) {
-        const rowStart: number = y * rowBytes + region.left * 4;
-        const rowEnd: number = y * rowBytes + region.right * 4;
-        for (let i: number = rowStart; i + 2 < rowEnd && i + 2 < bytes.length; i += 4) {
-          h1 = Math.imul(h1 ^ bytes[i], 16777619) >>> 0;
-          h1 = Math.imul(h1 ^ bytes[i + 1], 16777619) >>> 0;
-          h1 = Math.imul(h1 ^ bytes[i + 2], 16777619) >>> 0;
-          h2 = Math.imul(h2 ^ bytes[i + 2], 16777619) >>> 0;
-          h2 = Math.imul(h2 ^ bytes[i + 1], 16777619) >>> 0;
-          h2 = Math.imul(h2 ^ bytes[i], 16777619) >>> 0;
-          sampled += 1;
-        }
-      }
-      const result: ScreenDigestResult = {
-        hash: this.hex32(h1) + this.hex32(h2),
-        width: width,
-        height: height,
-        bytes: byteCount,
-        display_width: width,
-        display_height: height,
-        region_left: region.left,
-        region_top: region.top,
-        region_right: region.right,
-        region_bottom: region.bottom,
-        sampled_pixels: sampled,
-      };
-      return result;
+      return await this.digestPixels(pixelMap, width, height, args?.['region']);
     } catch (err) {
       const be = err as BusinessError<void>;
       hilog.error(0x0000, TAG, 'screen_digest failed: code=%{public}d msg=%{public}s',
@@ -1449,43 +1486,92 @@ export class ComputerControlService {
     }
   }
 
+  private checkCancellation(): void {
+    if (this.cancelPath.length > 0 && fs.accessSync(this.cancelPath)) {
+      throw fail(CANCELLED, '输入已中断，当前落点需要重新确认');
+    }
+  }
+
+  private async press(key: KeyCode): Promise<void> {
+    this.checkCancellation();
+    await this.keyboard!.pressKey(key);
+    this.heldKeys.add(key);
+  }
+
+  private async release(key: KeyCode): Promise<void> {
+    await this.keyboard!.releaseKey(key);
+    this.heldKeys.delete(key);
+  }
+
+  // 仅释放本执行端成功按下的输入。即使某次释放失败也继续清理其余按键。
+  private async releaseHeld(): Promise<void> {
+    for (const button of Array.from(this.heldButtons)) {
+      try {
+        await this.mouse!.releaseButton(button);
+        this.heldButtons.delete(button);
+      } catch (_) {
+        hilog.warn(0x0000, TAG, 'release mouse failed');
+      }
+    }
+    for (const key of Array.from(this.heldKeys).reverse()) {
+      try {
+        await this.release(key);
+      } catch (_) {
+        hilog.warn(0x0000, TAG, 'release key failed');
+      }
+    }
+    if (this.heldButtons.size > 0 || this.heldKeys.size > 0) {
+      throw fail(RELEASE_FAILED, '未能释放全部输入，请停止并检查设备');
+    }
+  }
+
   private async runOp(op: ControlOp, displayId: number): Promise<void> {
     switch (op.op) {
       case 'move': {
         await this.ensureControllers();
         const x = op.x ?? 0;
         const y = op.y ?? 0;
+        this.checkCancellation();
         await this.mouse!.moveTo(displayId, x, y);
         break;
       }
       case 'button_down':
         await this.ensureControllers();
+        this.checkCancellation();
         await this.mouse!.pressButton(buttonOf(op.button ?? 0));
+        this.heldButtons.add(buttonOf(op.button ?? 0));
         break;
       case 'button_up':
         await this.ensureControllers();
         await this.mouse!.releaseButton(buttonOf(op.button ?? 0));
+        this.heldButtons.delete(buttonOf(op.button ?? 0));
         break;
       case 'wheel': {
         await this.ensureControllers();
         const axis = axisOf(op.axis ?? 'vertical');
+        this.checkCancellation();
         await this.mouse!.beginAxis(axis, 0);
-        await this.mouse!.updateAxis(axis, op.value ?? 0);
-        await this.mouse!.endAxis(axis);
+        try {
+          this.checkCancellation();
+          await this.mouse!.updateAxis(axis, op.value ?? 0);
+        } finally {
+          await this.mouse!.endAxis(axis);
+        }
         break;
       }
       case 'key_down':
         await this.ensureControllers();
-        await this.keyboard!.pressKey(this.keyCodeOf(op.key) as KeyCode);
+        await this.press(this.keyCodeOf(op.key) as KeyCode);
         break;
       case 'key_up':
         await this.ensureControllers();
-        await this.keyboard!.releaseKey(this.keyCodeOf(op.key) as KeyCode);
+        await this.release(this.keyCodeOf(op.key) as KeyCode);
         break;
       case 'paste': {
         await this.ensureControllers();
         // 剪贴板写入必须先于组合键落地；op 串行保证了这一点（impl-06 D4）。
         const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, op.text ?? '');
+        this.checkCancellation();
         await pasteboard.getSystemPasteboard().setData(data);
         // 回读校验：setData 静默失败时 ctrl+v 会毫无反应（真机排查，impl-06 实施记录）。
         try {
@@ -1499,22 +1585,31 @@ export class ComputerControlService {
         // 优先用系统 PASTE 键（KEYCODE_PASTE）：Ctrl+V 在部分 IME/输入框会被吞掉
         // （impl-06 实施记录）。PASTE 键不可用时再退回 Ctrl+V。
         try {
-          await this.keyboard!.pressKey(KeyCode.KEYCODE_PASTE);
-          await this.keyboard!.releaseKey(KeyCode.KEYCODE_PASTE);
+          await this.press(KeyCode.KEYCODE_PASTE);
         } catch (pasteErr) {
-          hilog.warn(0x0000, TAG, 'KEYCODE_PASTE failed, fallback ctrl+v: %{public}s',
-            JSON.stringify(pasteErr));
-          await this.keyboard!.pressKey(KeyCode.KEYCODE_CTRL_LEFT);
-          await this.keyboard!.pressKey(KeyCode.KEYCODE_V);
-          await this.keyboard!.releaseKey(KeyCode.KEYCODE_V);
-          await this.keyboard!.releaseKey(KeyCode.KEYCODE_CTRL_LEFT);
+          this.checkCancellation();
+          hilog.warn(0x0000, TAG, 'KEYCODE_PASTE failed, fallback ctrl+v');
+          await this.press(KeyCode.KEYCODE_CTRL_LEFT);
+          await this.press(KeyCode.KEYCODE_V);
+          await this.release(KeyCode.KEYCODE_V);
+          await this.release(KeyCode.KEYCODE_CTRL_LEFT);
+          break;
+        }
+        await this.release(KeyCode.KEYCODE_PASTE);
+        break;
+      }
+      case 'sleep': {
+        let remaining = Math.min(op.ms ?? 0, 10_000);
+        while (remaining > 0) {
+          this.checkCancellation();
+          const slice = Math.min(remaining, 20);
+          await sleep(slice);
+          remaining -= slice;
         }
         break;
       }
-      case 'sleep':
-        await sleep(Math.min(op.ms ?? 0, 10_000));
-        break;
       case 'reset':
+        await this.releaseHeld();
         break;
       default:
         throw fail(999999, `unknown op: ${op.op ?? '(none)'}`);
@@ -1745,6 +1840,12 @@ export class ComputerControlService {
   private errorCodeOf(err: Error): string {
     const code: number | undefined =
       err instanceof ControlError ? err.errorCode : (err as BusinessError<void>).code;
+    if (code === CANCELLED) {
+      return 'interaction_cancelled';
+    }
+    if (code === RELEASE_FAILED) {
+      return 'release_failed';
+    }
     if (code === 201) {
       return 'not_authorized';
     }
@@ -1825,7 +1926,7 @@ export class ComputerControlService {
       for (const name of fs.listFileSync(this.bridgeDir)) {
         // permission.request 不在这里清：主进程 CuaLauncher 启动时已清理遗留请求，
         // 而运行中 host 刚写下的请求不能被 :cua 启动清理误删。
-        if (name.startsWith(CMD_PREFIX) || name.startsWith(ACK_PREFIX)) {
+        if (name.startsWith(CMD_PREFIX) || name.startsWith(ACK_PREFIX) || name.startsWith(CANCEL_PREFIX)) {
           fs.unlinkSync(`${this.bridgeDir}/${name}`);
         }
       }

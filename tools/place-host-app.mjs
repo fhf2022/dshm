@@ -143,10 +143,15 @@ FILES.push('dshm-profile-writer.cjs');
 FILES.push('startup-work.cjs');
 FILES.push('dshm-plugin-state.js');
 FILES.push('dshm-device-control.cjs');
+FILES.push('dshm-device-fast.cjs');
+FILES.push('dshm-device-local.cjs');
+FILES.push('dshm-device-voice.cjs');
+FILES.push('dshm-device-inspector.cjs');
 // 电脑控制 CUA 宿主编排（2026-12-16）：漏掉它 main.js 顶层 require 直接 MODULE_NOT_FOUND。
 FILES.push('dshm-computer-control.cjs');
 // 语音/屏幕伴随模式（2026-12-22）：main.js 顶层 require；漏掉会被 try/catch 吞成 diag，伴随模式静默不可用。
 FILES.push('dshm-companion.cjs');
+FILES.push('dshm-interaction.cjs');
 // 耳机语音助手（2026-12-23）：main.js 顶层 require；漏掉会被 try/catch 吞成 diag。
 FILES.push('dshm-headset.cjs');
 FILES.push('dshm-floating.cjs');
