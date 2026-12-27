@@ -52,6 +52,7 @@ async function scenario(options = {}, exercise) {
     },
   };
   const io = {
+    getExitRect: () => options.exitRect,
     refreshFrame: options.refreshFrame,
     diag(line) { logs.push(line); },
     createHdcSession: () => ({ close() {} }),
@@ -137,6 +138,25 @@ async function scenario(options = {}, exercise) {
   });
   assert.equal(ordinary.result.code, 'floating_blocked');
   console.log('OK  置顶球遮挡点击和自动翻页时不下发触摸，请求换边且不重放');
+}
+
+{
+  const windows = 'dshmdebug0 0 7000 5 1 1 0 118 0 [ 0 78 3000 1793 ] [ 0 0 ] [ 1 1 0.5 0.5 ]\n';
+  const exitRect = { left: 8, top: 813, right: 265, bottom: 851, vw: 1536, vh: 909 };
+  const ordinary = opts => {
+    assert.equal(opts.blocked(32, 1930), null, '下方 Dock 未被退出按钮覆盖');
+    return opts.blocked(32, 1718);
+  };
+  const test = await scenario({ windows, exitRect, ordinary }, s => s.run({ action: 'tap', x: 32, y: 1718 }));
+  assert.equal(test.result.code, 'realtime_exit');
+  assert.equal(test.result.action_sent, false);
+  const scoped = { left: 10, top: 160, right: 150, bottom: 200, vw: 300, vh: 300 };
+  const small = windows.replace('0 78 3000 1793', '0 0 300 300');
+  const byText = await scenario({ windows: small, exitRect: scoped },
+    s => s.run({ action: 'tap', snapshotId: 's1', text: '下一页' }));
+  assert.equal(byText.result.code, 'realtime_exit');
+  assert.deepEqual(byText.actions, []);
+  console.log('OK  实时退出按钮阻止普通和快照点击，系统任务栏仍可正常点击');
 }
 
 for (const effort of ['off', 'none']) {

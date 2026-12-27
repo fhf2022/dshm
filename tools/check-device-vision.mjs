@@ -20,7 +20,7 @@ async function scenario(test) {
     async captureScreen(_port, opts) {
       requests.push(opts.region);
       return { ...view(), image: Buffer.from('image-demo'), left: 200, top: 100,
-        spanX: 2000, spanY: 1400, width: 1000, height: 700 };
+        spanX: 2000, spanY: 1400, width: 1000, height: 700, ...scene.viewport };
     },
     async sampleScreen() { return scene.next ? scene.next() : view(); },
     async focusScreen() { return view(); },
@@ -52,6 +52,21 @@ async function scenario(test) {
     assert.doesNotMatch(log.join('\n'), /visual-test|image-demo|aW1hZ2UtZGVtbw==/);
   } finally { fast.close(); }
 }
+
+await scenario(async ({ screen, act, scene, writes }) => {
+  scene.viewport = { left: 0, top: 0, spanX: 3000, spanY: 2000, width: 1280, height: 856 };
+  const start = await screen();
+  scene.exitRects = [{ left: 15, top: 1683, right: 517, bottom: 1756 }];
+  const blocked = await act(start.frameId, { action: 'click', x: 13, y: 735 });
+  assert.equal(blocked.reason, 'realtime_exit');
+  assert.equal(blocked.action_sent, false);
+  assert.equal(writes.length, 0);
+  const next = await screen();
+  const dock = await act(next.frameId, { action: 'click', x: 13, y: 828 });
+  assert.equal(dock.executed, 1);
+  assert.deepEqual(writes, ['uitest uiInput click 31 1935']);
+  console.log('OK  全屏图片坐标可点到底部 Dock，派发前复核最新退出按钮位置');
+});
 
 await scenario(async ({ screen, act, run, requests, writes }) => {
   const first = await screen();

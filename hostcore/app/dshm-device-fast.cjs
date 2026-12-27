@@ -6,7 +6,7 @@ const { setTimeout: wait } = require('node:timers/promises');
 const { pageIntent, pageNumber, accepts, predict, sampleDelay } = require('./dshm-interaction.cjs');
 const { localTap, browserAddress, addressHit } = require('./dshm-device-local.cjs');
 const { createVision } = require('./dshm-device-vision.cjs');
-const { ALL_WINDOWS } = require('./dshm-device-screen.cjs');
+const { ALL_WINDOWS, exitButtonRects } = require('./dshm-device-screen.cjs');
 
 function rect(bounds) {
   const match = /^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$/.exec(bounds);
@@ -488,7 +488,15 @@ function createDeviceFast(ctx, io) {
   const speech = new Map();
   let owner, source, connection, endpoint;
   let moveBefore = 0, ballAliveUntil = 0;
+  function obstacles(table) {
+    const ball = ballBounds(table);
+    const exits = exitButtonRects(table, io.getExitRect?.());
+    return { contains: (x, y) => ball?.contains(x, y), exits };
+  }
   function blocked(ball, x, y) {
+    if (ball?.exits?.some(r => x >= r.left && x < r.right && y >= r.top && y < r.bottom)) {
+      return error('realtime_exit', '这里是实时操控退出按钮，未点击。请重新看全屏定位。');
+    }
     if (!ball?.contains(x, y)) return null;
     moveBefore = Date.now() + 2500;
     return error('floating_blocked', '悬浮球遮挡目标，已请求换边。请等待让开后重新观察，不要重试旧坐标。');
@@ -530,7 +538,7 @@ function createDeviceFast(ctx, io) {
     sampler.clearReference(sid);
     const ticket = Symbol();
     speech.set(sid, ticket);
-    if (owner && owner.sid === sid && !['observe', 'screen'].includes(owner.action)) {
+    if (owner && owner.sid === sid && !['observe', 'screen', 'apps'].includes(owner.action)) {
       const state = sessions.get(sid);
       if (state && owner.sent) state.needsObservation = 'sent';
       interrupt(owner, 'speech');
@@ -695,7 +703,7 @@ function createDeviceFast(ctx, io) {
 
   async function active(port, opts, frame) {
     const current = await io.runShell(port, ALL_WINDOWS, opts);
-    opts.ball = current.ok ? ballBounds(current.output) : null;
+    opts.ball = current.ok ? obstacles(current.output) : null;
     return current.ok && current.output.match(/^Focus window:\s*(\d+)/m)?.[1] === frame.window.id;
   }
 
@@ -824,7 +832,8 @@ function createDeviceFast(ctx, io) {
       if (!accepts(intent, candidate)) return receipt('prediction_missed');
       if (!await active(port, opts, after)) return receipt('window_changed');
       signal.throwIfAborted();
-      if (blocked(opts.ball, now.target.x, now.target.y)) return receipt('floating_blocked');
+      const hit = blocked(opts.ball, now.target.x, now.target.y);
+      if (hit) return receipt(hit.code);
       if (Date.now() - started > 8000 || Date.now() - after.capturedAt > 600) return receipt('expired');
       clicked = true;
       // 单页指令以翻页结束。先记录派发，断连或读取新快照均不能再消费这条指令。
@@ -853,7 +862,7 @@ function createDeviceFast(ctx, io) {
 
   async function run(port, p, base, response, ordinary) {
     // 诊断只记已知动作和固定原因。不能把工具参数、会话标识或设备原始错误写入日志。
-    const action = ['observe', 'tap', 'swipe', 'key', 'input', 'launch', 'exec', 'screen', 'actions'].includes(p.action) ? p.action : 'unknown';
+    const action = ['observe', 'tap', 'swipe', 'key', 'input', 'launch', 'apps', 'exec', 'screen', 'actions'].includes(p.action) ? p.action : 'unknown';
     const visual = action === 'screen' || action === 'actions';
     const deny = (code, message, extra) => {
       io.diag?.('device-fast ' + JSON.stringify({ action, status: code, action_sent: false, ...extra }));
@@ -875,13 +884,16 @@ function createDeviceFast(ctx, io) {
       return deny('instruction_pending', '已暂停设备操作，等待用户的新指令生效。请勿重试旧动作。',
         { reason: state.steering?.pending.size ? 'steer' : 'paused' });
     }
-    if (speech.has(sid) && !['observe', 'screen'].includes(action)) {
+    if (speech.has(sid) && !['observe', 'screen', 'apps'].includes(action)) {
       return deny('instruction_pending', '正在接收语音，暂不执行输入。可读取当前窗口，勿重复已派发的操作。', { reason: 'speech' });
     }
     if (matched) state.calls.delete(id);
     if (((sid && id) || visual) && !matched) return deny('stale_call', '旧指令的工具调用已失效，请根据最新消息重新判断。');
     // 新指令已生效，普通 HDC 操作不依赖应用窗口。旧调用、旧快照与批量操作仍按各自的规则处理。
     const pointer = action === 'tap' || action === 'swipe';
+    if (action === 'tap' && io.getExitRect?.() && typeof p.text === 'string' && p.text.trim() === '退出实时操控') {
+      return deny('realtime_exit', '实时操控退出按钮由用户操作，未点击。');
+    }
     const latest = matched && source?.sid === sid && source.port === port &&
       Date.now() - source.frame.capturedAt <= 30000 ? source.frame : null;
     const directPointer = pointer && p.beats === undefined && p.anchor_text === undefined &&
@@ -901,13 +913,14 @@ function createDeviceFast(ctx, io) {
     const guardedWrite = pointer && !directPointer;
     if (guardedWrite && !matched) return deny('stale_call', '当前会话的调用已过期，请重新观察');
     const lease = owner = { sid, action, controller: new AbortController(), sent: false };
-    if (!visual) vision.clear();
-    if (action !== 'observe') sampler.cancel();
+    if (!visual && action !== 'apps') vision.clear();
+    if (action !== 'observe' && action !== 'apps') sampler.cancel();
     const cancel = () => interrupt(lease, 'request_closed');
     response?.once('close', cancel);
     try {
       if (response?.destroyed) cancel();
       lease.controller.signal.throwIfAborted();
+      if (action === 'apps') return await ordinary({ ...opts, signal: lease.controller.signal });
       if (visual) {
         if (!io.captureScreen || !io.focusScreen) {
           return deny('screen_unavailable', '视觉工具不可用，请改用 device_observe。');
@@ -969,11 +982,11 @@ function createDeviceFast(ctx, io) {
       discard();
       const ordinaryOpts = { ...base, session: opts.session, signal: lease.controller.signal };
       if (matched && action === 'tap') ordinaryOpts.accessibilityDoubleTap = latest?.accessibilityDoubleTap === true;
-      if (Date.now() < ballAliveUntil && ['tap', 'swipe'].includes(p.action)) {
+      if ((Date.now() < ballAliveUntil || io.getExitRect?.()) && ['tap', 'swipe'].includes(p.action)) {
         const current = await io.runShell(port, ALL_WINDOWS, ordinaryOpts);
         lease.controller.signal.throwIfAborted();
         if (!current.ok) return deny('window_unknown', '无法核实悬浮窗位置，未操作');
-        const ball = ballBounds(current.output);
+        const ball = obstacles(current.output);
         ordinaryOpts.windowTable = current.output;
         ordinaryOpts.blocked = (x, y) => blocked(ball, x, y);
       }
@@ -987,7 +1000,7 @@ function createDeviceFast(ctx, io) {
           sampler.clearReference(sid);
         } else sampler.markAction(state);
       }
-      if (!result?.ok) lease.status = result?.code === 'floating_blocked' ? 'floating_blocked' : 'command_failed';
+      if (!result?.ok) lease.status = ['floating_blocked', 'realtime_exit'].includes(result?.code) ? result.code : 'command_failed';
       return result;
     } catch {
       if (visual) vision.clear(sid);

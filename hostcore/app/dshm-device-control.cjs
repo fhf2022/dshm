@@ -739,29 +739,92 @@ function declaredLauncher(output, bundleName, systemOnly = false) {
   return matches.length === 1 ? matches[0].name : null;
 }
 
-// 应用名在设备本地解析，只把唯一匹配的包名交给启动命令。模型不接收应用清单。
-async function resolveApp(port, label, opts) {
+const bundlePattern = /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$/;
+const appKey = text => text.normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+
+// 每次读当前设备。查询词和显示名均不拼进命令，包名必须通过和启动相同的格式检查。
+async function installedApps(port, opts) {
   const result = await runShell(port, 'bm dump -a -l', { ...opts, onDispatch: undefined });
   if (!result.ok) return { ok: false, error: '读取应用名称失败，请检查无线调试连接' };
-  let apps;
-  try { apps = JSON.parse(result.output.replace(/\0+$/, '').trim()); } catch {}
-  if (!Array.isArray(apps)) return { ok: false, error: '设备不支持按名称查询，请改用桌面或已知包名' };
-  const exact = value => value.normalize('NFKC').replace(/\s+/g, '').toLowerCase();
-  const wanted = exact(label);
-  const matches = new Set(), vendor = new Set();
-  for (const app of apps) {
+  let rows;
+  try { rows = JSON.parse(result.output.replace(/\0+$/, '').trim()); } catch {}
+  if (!Array.isArray(rows)) return { ok: false, error: '设备不支持按名称查询，请改用桌面或已知包名' };
+  const list = new Map();
+  for (const app of rows) {
     if (typeof app?.label !== 'string' || typeof app.bundleName !== 'string' ||
-        !/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$/.test(app.bundleName)) continue;
-    const name = exact(app.label);
-    if (name === wanted) matches.add(app.bundleName);
-    else if (name && app.bundleName.startsWith('com.huawei.') && ('华为' + name === wanted || 'huawei' + name === wanted)) {
-      vendor.add(app.bundleName);
-    }
+        !bundlePattern.test(app.bundleName) || list.has(app.bundleName)) continue;
+    const label = app.label.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').trim();
+    if (label) list.set(app.bundleName, { label, name: appKey(label), bundle: app.bundleName });
   }
-  if (!matches.size) for (const bundle of vendor) matches.add(bundle);
-  if (matches.size !== 1) return { ok: false, error: matches.size ?
-    '多个应用同名，未启动，请先问用户要打开哪一个。' : '未找到同名应用，请核对桌面名称，不要猜测包名。' };
-  return { ok: true, bundle: [...matches][0] };
+  return { ok: true, list: [...list.values()] };
+}
+
+// 一处多字、漏字、错字或相邻字颠倒。仅用于提示候选。
+function nearAppName(a, b) {
+  if (Math.min(a.length, b.length) < 2 || Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  if (a.length !== b.length) return a.length > b.length ?
+    a.slice(i + 1) === b.slice(i) : a.slice(i) === b.slice(i + 1);
+  return a.slice(i + 1) === b.slice(i + 1) ||
+    (a[i] === b[i + 1] && a[i + 1] === b[i] && a.slice(i + 2) === b.slice(i + 2));
+}
+
+function appMatches(list, wanted) {
+  const vendor = /^(华为|huawei)(?=.)/;
+  const unbranded = wanted.replace(vendor, '');
+  const tail = wanted.split('.').pop();
+  function rank({ name, bundle }) {
+    if (name === wanted) return 0;
+    if (bundle.startsWith('com.huawei.') && name.replace(vendor, '') === unbranded) return 1;
+    const id = bundle.toLowerCase();
+    if (id === wanted) return 2;
+    if (name.startsWith(wanted)) return 3;
+    if (name.includes(wanted)) return 4;
+    if (tail && id.endsWith('.' + tail)) return 5;
+    if (id.includes(wanted)) return 6;
+    if (nearAppName(name, wanted)) return 7;
+    if (nearAppName(id, wanted)) return 8;
+    return Infinity;
+  }
+  return list.map(app => ({ ...app, rank: rank(app) })).filter(app => Number.isFinite(app.rank))
+    .sort((a, b) => a.rank - b.rank || a.name.length - b.name.length);
+}
+
+// 显示名作为引号内的数据返回；重名时展示不同包名，避免仅凭显示名误选。
+function appChoices(matches) {
+  return matches.slice(0, 6).map(app => JSON.stringify(app.label) + '（' + app.bundle + '）').join('、');
+}
+
+async function apps(port, query, opts) {
+  if (query != null && typeof query !== 'string') return { ok: false, error: '应用查询词应为文本' };
+  const data = await installedApps(port, opts);
+  if (!data.ok) return data;
+  const wanted = appKey(query || '');
+  if (wanted) return { ok: true, output: appChoices(appMatches(data.list, wanted)) ||
+    '未找到匹配的已安装应用，可留空查询全部应用名称。' };
+  const labels = new Map();
+  for (const { name, label, bundle } of data.list) {
+    if (!labels.has(name)) labels.set(name, { label, bundles: [] });
+    labels.get(name).bundles.push(bundle);
+  }
+  const output = [...labels.values()].map(({ label, bundles }) => JSON.stringify(label) +
+    (bundles.length > 1 ? '（' + bundles.join('、') + '）' : '')).join('、');
+  return { ok: true, output: output || '设备未返回可识别的应用名称。' };
+}
+
+async function resolveApp(port, label, opts) {
+  const data = await installedApps(port, opts);
+  if (!data.ok) return data;
+  const matches = appMatches(data.list, appKey(label));
+  const best = matches[0];
+  if (!best) return { ok: false, error: '未找到同名应用。用 device_apps 查名称片段或列出本机应用。' };
+  // 只有唯一的精确显示名或华为前缀匹配能直接启动，模糊匹配即便唯一也不执行。
+  if (best.rank <= 1 && matches[1]?.rank !== best.rank) return { ok: true, bundle: best.bundle };
+  const ambiguous = best.rank <= 1;
+  const choices = appChoices(ambiguous ? matches.filter(app => app.rank === best.rank) : matches);
+  return { ok: false, error: (ambiguous ? '多个应用同名，未启动。请向用户确认候选：' :
+    '未找到同名应用，未启动。结合上下文确认后用准确名称打开，有歧义再询问。候选：') + choices };
 }
 
 /** 拉起应用。 */
@@ -774,7 +837,7 @@ async function launch(port, bundleName, abilityName, options) {
   if (abilityName !== undefined && !/^[A-Za-z][A-Za-z0-9_.]*$/.test(String(abilityName))) {
     return { ok: false, error: 'abilityName 非法' };
   }
-  if (!/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$/.test(bundleName)) {
+  if (!bundlePattern.test(bundleName)) {
     const match = await resolveApp(port, bundleName, opts);
     if (!match.ok) return match;
     bundleName = match.bundle;
@@ -802,7 +865,12 @@ async function launch(port, bundleName, abilityName, options) {
     }
   }
   if (metadata.ok && /failed to get information/i.test(metadata.output)) {
-    return { ok: false, error: '包名不存在，未启动。请直接用设备上的应用名称调用 device_launch。' };
+    if (!opts.signal?.aborted) {
+      const data = await installedApps(port, opts);
+      const choices = data.ok && appChoices(appMatches(data.list, appKey(bundleName)));
+      if (choices) return { ok: false, error: '包名不存在，未启动。请向用户确认候选：' + choices };
+    }
+    return { ok: false, error: '包名不存在，未启动。用 device_apps 查本机应用，按显示名调用 device_launch。' };
   }
   // 仅在系统明确表示没有匹配入口时回退。断连、超时或权限失败都不重放启动。
   const noMatch = (r) => !r.ok && /10103101|Failed to find a matching application|ability (?:does not exist|not found)/i.test(r.error);
@@ -1187,9 +1255,12 @@ function registerDeviceControl(ctx, options) {
       diag('设备操控：ctx.webServer 不可用，跳过注册');
       return null;
     }
+    let exitRect;
+    const getExitRect = () => exitRect;
     const fast = require('./dshm-device-fast.cjs').createDeviceFast(ctx, {
       observe, rememberFrame, swipe, tap, inputText, key, runShell, createHdcSession, diag,
-      ...(typeof opts.loadSharp === 'function' && createDeviceScreen({ runShell, observe, loadSharp: opts.loadSharp })),
+      getExitRect,
+      ...(typeof opts.loadSharp === 'function' && createDeviceScreen({ runShell, getExitRect, loadSharp: opts.loadSharp })),
       refreshFrame: require('./dshm-device-inspector.cjs').refreshFrame,
     });
     ctx.webServer.register({
@@ -1418,6 +1489,7 @@ function registerDeviceControl(ctx, options) {
               case 'swipe': return swipe(port, parsed, original);
               case 'key': return key(port, parsed.name, original);
               case 'input': return inputText(port, parsed.text, original);
+              case 'apps': return apps(port, parsed.query, original);
               case 'launch': return launch(port, parsed.bundle, parsed.ability, original);
               default: return { ok: false, error: 'unknown action' };
             }
@@ -1443,7 +1515,8 @@ function registerDeviceControl(ctx, options) {
         if (revision === authEpoch && settings.autoReconnect && result.ok) authenticatedPort = port;
       }).catch(() => {}).finally(() => { reconnecting = false; });
     }
-    return { keyDir, close: fast.close, holdSpeech: fast.holdSpeech, takeBallMove: fast.takeBallMove };
+    return { keyDir, close: fast.close, holdSpeech: fast.holdSpeech, takeBallMove: fast.takeBallMove,
+      setExitRect(box) { exitRect = box; } };
   } catch (error) {
     diag('设备操控：注册失败 ' + String(error && error.message ? error.message : error));
     return null;
@@ -1452,7 +1525,7 @@ function registerDeviceControl(ctx, options) {
 
 module.exports = {
   registerDeviceControl, authenticate, runShell, createHdcSession,
-  observe, tap, swipe, key, inputText, launch,
+  observe, tap, swipe, key, inputText, apps, launch,
   /* 供门禁/宿主自检直接调用（2026-12-07 无线调试端口发现）。 */
   discoverDebugPort, probeHdcPort, scanAndIdentifyHdc,
 };

@@ -1,12 +1,17 @@
 // 真实截图/窗口协议解析，HDC 和图像编解码使用内存桩。不会连接设备或保存图像。
 import assert from 'node:assert/strict';
-import { createDeviceScreen } from '../hostcore/app/dshm-device-screen.cjs';
+import { createDeviceScreen, exitButtonRects } from '../hostcore/app/dshm-device-screen.cjs';
 
 const app = 'demo0 0 315 21 1 102 0 120 0 [ 300 300 2000 1400 ] [ 0 0 ] [ 1 1 0.5 0.5 ]';
 const ball = 'DshFloatingBall 0 112 30 1 102 0 122 0 [ 1600 1200 300 160 ] [ 0 0 ] [ 1 1 0.5 0.5 ]';
 const mic = 'dshmdebug1 0 4112 244 1 102 0 121 0 [ 2677 1228 76 76 ] [ 0 0 ] [ 1 1 0.5 0.5 ]';
+const desktop = 'SCBDesktop5 0 123 8 2001 1 0 2 0 [ 0 0 3000 2000 ] [ 0 0 ] [ 1 1 0.5 0.5 ]';
+// GEM-W00 电脑模式，DSHM 主窗口下沿正好止于 Dock 上沿。
+const dshm = 'dshmdebug0 0 46565 145 1 1 0 118 0 [ 0 78 3000 1793 ] [ 0 0 ] [ 1 1 0.5 0.5 ]';
+const dock = 'SCBSmartDock7 0 9975 12 2116 1 0 902 0 [ 0 1871 3000 129 ] [ 0 0 ] [ 1 1 0.5 0.5 ]';
+const bottom = 'SCBSmartDockMask6 0 9975 11 2116 1 0 901 0 [ 0 1990 3000 11 ] [ 0 0 ] [ 1 1 0.5 0.5 ]';
 const table = [
-  'SCBDesktop5 0 123 8 2001 1 0 2 0 [ 0 0 3000 2000 ] [ 0 0 ] [ 1 1 0.5 0.5 ]',
+  desktop,
   'SCBGestureBack20 0 123 25 2111 1 0 4102 0 [ 0 0 3000 2000 ] [ 0 0 ] [ 1 1 0.5 0.5 ]',
   'SCBScreenLock14 0 123 19 2110 1 0 -1 0 [ 0 0 3000 2000 ] [ 0 0 ] [ 1 1 0.5 0.5 ]',
   app, ball, 'Focus window: 21',
@@ -17,6 +22,16 @@ const detail = [
   'WindowRect: [ 300, 300, 2000, 1400 ]', 'scaleX: 1', 'scaleY: 1', 'Offset: [ 0, 0 ]', 'ParentWindowId: 0',
 ].join('\n');
 const scope = { bundle: 'demo.ui', onDispatch: () => assert.fail('读取不应登记为输入') };
+
+function fullScreen(frame) {
+  assert.equal(frame.ok, true, frame.code);
+  assert.deepEqual([frame.left, frame.top, frame.spanX, frame.spanY], [0, 0, 3000, 2000]);
+  assert.deepEqual([frame.width, frame.height], [1280, 856]);
+}
+
+function pixelAt(image, x, y) {
+  return image.bytes[(image.width * y + x) * 3];
+}
 
 function fixture() {
   const state = { table, detail, pid: '315', calls: [], images: [], encoded: '/9j/2Q==' };
@@ -47,7 +62,8 @@ function fixture() {
     };
     return image;
   }
-  const io = createDeviceScreen({ loadSharp: () => sharp, observe: async () => state.layout, async runShell(_port, cmd, opts) {
+  const io = createDeviceScreen({ loadSharp: () => sharp, getExitRect: () => state.exitRect,
+    observe: async () => assert.fail('全屏取图不应读取控件树'), async runShell(_port, cmd, opts) {
     state.calls.push(cmd);
     state.readMarkedAsWrite ||= !!opts.onDispatch;
     const capture = /snapshot_display -w (\d+) -h (\d+)/.exec(cmd);
@@ -71,11 +87,11 @@ function fixture() {
   const api = fixture();
   api.state.table += '\nsoftKeyboard1 0 13281 9 2105 102 0 3902 0 [ 0 0 3000 2000 ] [ 0 0 ] [ 1 1 0 0 ]';
   assert.equal((await api.focusScreen(5010, scope)).keyboard, true);
-  assert.equal((await api.captureScreen(5010, scope)).code, 'screen_keyboard');
-  api.state.layout = { ok: true, window: { id: '21', focused: true, bounds: '[300,300][2300,1250]' } };
-  const screen = await api.captureScreen(5010, scope);
-  assert.ok(screen.ok && screen.top + screen.spanY <= 1231);
+  fullScreen(await api.captureScreen(5010, scope));
+  assert.equal(pixelAt(api.state.images[0], 400, 790), 73);
+  assert.equal(api.state.calls.some(c => c.includes('dumpLayout')), false);
 }
+console.log('OK  键盘弹出时仍返回全屏和键盘区域，无额外控件树读取');
 
 {
   const api = fixture(), { state } = api;
@@ -89,13 +105,11 @@ function fixture() {
   assert.equal(frame.samples[300 * 40 + 40], 73);
   assert.equal(frame.samples[300 * 125 + 165], 0);
   assert.equal(frame.samples[300 * 10 + 10], 0);
-  assert.deepEqual([frame.left, frame.top, frame.spanX, frame.spanY], [300, 300, 2000, 1400]);
-  assert.deepEqual([frame.width, frame.height], [1280, 896]);
-  assert.deepEqual(state.crop, { left: 192, top: 192, width: 1280, height: 896 });
+  fullScreen(frame);
+  assert.deepEqual(state.crop, { left: 0, top: 0, width: 1280, height: 856 });
   assert.ok(Buffer.isBuffer(frame.image));
-  const { bytes, width } = state.images[0];
-  assert.equal(bytes[0], 73);
-  assert.equal(bytes[(640 * width + 896) * 3], 0, '成图中也要遮住悬浮球');
+  assert.equal(pixelAt(state.images[0], 0, 0), 73);
+  assert.equal(pixelAt(state.images[0], 740, 550), 0, '成图中也要遮住悬浮球');
   assert.equal(state.readMarkedAsWrite, false);
   const cmds = state.calls.filter(c => c.includes('snapshot_display'));
   assert.equal(cmds.length, 1, '同次截图复用缩小采样，不再发第二次截图');
@@ -112,7 +126,7 @@ function fixture() {
   assert.deepEqual(small.samples, frame.samples);
   assert.equal(small.image, undefined);
 }
-console.log('OK  同一张原图生成焦点窗口 JPEG 与小图，排除悬浮球，三种读取的几何一致');
+console.log('OK  同一张原图生成全屏 JPEG 与焦点窗口小图，排除悬浮球，三种读取的几何一致');
 
 {
   const api = fixture(), { state } = api;
@@ -150,13 +164,80 @@ console.log('OK  小窗口摘要不足不妨碍正常截图');
   assert.deepEqual([frame.width, frame.height], [400, 400]);
   assert.equal(api.state.images[0].bytes[0], 73, '区域以外的球不应涂到区域内');
   assert.ok(api.state.calls.some(c => c.includes('snapshot_display -w 3000 -h 2000')));
-  for (const patch of [{ left: 25 }, { right: 2500 }, { bottom: NaN }, { right: 400 }, { top: '500' }]) {
+  for (const patch of [{ left: -1 }, { right: 3001 }, { bottom: 2001 }, { bottom: NaN }, { right: 400 }, { top: '500' }]) {
     const result = await api.captureScreen(5010, { region: { ...region, ...patch } });
     assert.equal(result.ok, false);
   }
   assert.equal(api.state.calls.filter(c => c.includes('snapshot_display')).length, 1);
 }
 console.log('OK  局部放大使用物理坐标，越界或无效区域不截屏');
+
+{
+  const api = fixture(), { state } = api;
+  state.table = [desktop, dshm, dock, bottom, mic, 'Focus window: 145'].join('\n');
+  state.detail = 'WinId: 145\nPid: 46565\nisPrivacyMode: false';
+  state.exitRect = { left: 10, right: 160, top: 790, bottom: 828, vw: 1500, vh: 860 };
+  const frame = await api.captureScreen(5010);
+  fullScreen(frame);
+  const [image] = state.images;
+  assert.equal(pixelAt(image, 64, 829), 73, 'DSHM 左下方 Dock 可见');
+  assert.equal(pixelAt(image, 64, 854), 0, '仅底部遮罩保持遮盖');
+  assert.equal(pixelAt(image, 1155, 540), 0, '语音小窗仍遮盖');
+  assert.equal(pixelAt(image, 64, 760), 0, '退出开关遮盖');
+  assert.equal(pixelAt(image, 176, 760), 73, '开关旁的内容仍可见');
+  assert.deepEqual(frame.exitRects, [{ left: 17, top: 1728, right: 323, bottom: 1810 }]);
+  assert.deepEqual(exitButtonRects(state.table, state.exitRect), frame.exitRects);
+  const focus = await api.focusScreen(5010, { window: frame.window });
+  assert.deepEqual(focus.exitRects, frame.exitRects);
+  assert.equal(focus.ballRects.length, 1);
+  const region = { left: 0, top: 1871, right: 600, bottom: 2000 };
+  const zoom = await api.captureScreen(5010, { window: frame.window, region });
+  assert.equal(zoom.ok, true, zoom.code);
+  assert.deepEqual([zoom.left, zoom.top, zoom.spanX, zoom.spanY], [0, 1871, 600, 129]);
+  assert.deepEqual([zoom.width, zoom.height], [600, 129]);
+  assert.equal(pixelAt(state.images[1], 225, 50), 73);
+  assert.equal(pixelAt(state.images[1], 225, 127), 0);
+  assert.deepEqual(exitButtonRects(state.table + '\n' + app.replace('300 300 2000 1400', '0 0 3000 2000'),
+    state.exitRect), [], '其他应用覆盖 DSHM 时不屏蔽其相同坐标');
+}
+console.log('OK  GEM-W00 任务栏可见并可独立放大，仅遮盖底部遮罩、悬浮球和退出开关');
+
+{
+  const shell = [desktop, dock, bottom, ball].join('\n');
+  const desktopDetail = 'WinId: 8\nPid: 123\nisPrivacyMode: false';
+  for (const focus of ['', '\nFocus window: 0']) {
+    const api = fixture(), { state } = api;
+    state.table = shell + focus;
+    state.detail = desktopDetail;
+    const frame = await api.captureScreen(5010);
+    fullScreen(frame);
+    assert.equal(frame.window, '8');
+    assert.equal(state.calls.filter(c => c.includes("'-w 8'")).length, 2, '取图前后都要核对桌面详情');
+    assert.equal(pixelAt(state.images[0], 500, 825), 73);
+    assert.equal(pixelAt(state.images[0], 740, 550), 0);
+    assert.equal((await api.focusScreen(5010, { window: '8' })).geometry, frame.geometry);
+  }
+  for (const [windows, info = desktopDetail, options = {}] of [
+    [shell, desktopDetail, scope], [shell + '\n' + app], [dock],
+    [shell + '\n' + desktop.replace(' 123 8 ', ' 123 9 ')],
+    [shell, desktopDetail.replace('false', 'true')], [shell, detail],
+    [shell + '\nSCBScreenLock14 0 123 19 2110 1 0 800 0 [ 0 0 3000 2000 ] [ 0 0 ] [ 1 1 0 0 ]'],
+  ]) {
+    const api = fixture();
+    api.state.table = windows;
+    api.state.detail = info;
+    api.state.pid = '123';
+    assert.equal((await api.captureScreen(5010, options)).ok, false);
+    assert.equal(api.state.calls.some(c => c.includes('snapshot_display')), false);
+  }
+  const late = fixture();
+  late.state.table = shell;
+  late.state.detail = desktopDetail;
+  late.state.onCapture = () => { late.state.detail = desktopDetail.replace('false', 'true'); };
+  assert.equal((await late.captureScreen(5010)).ok, false);
+  assert.equal(late.state.images.length, 0);
+}
+console.log('OK  无焦点只接受唯一且没有应用占用的桌面，保留包名、锁屏、隐私及归属限制');
 
 {
   const api = fixture();
@@ -176,7 +257,6 @@ console.log('OK  语音小窗作为遮挡区域，不能作为操控目标');
   // GEM-W00 的全屏窗口，系统底部的矩形超出显示边界一个像素。
   const api = fixture();
   const top = 'SCBGestureBar55 0 9975 65 2109 1 0 819 0 [ 0 0 3000 17 ] [ 0 0 ] [ 1 1 0.5 0.5 ]';
-  const bottom = 'SCBSmartDockMask6 0 9975 11 2116 1 0 901 0 [ 0 1990 3000 11 ] [ 0 0 ] [ 1 1 0.5 0.5 ]';
   api.state.table = table.replace('300 300 2000 1400', '0 0 3000 2000') + '\n' + top;
   api.state.detail = detail.replace('300, 300, 2000, 1400', '0, 0, 3000, 2000');
   api.state.onCapture = () => {
@@ -196,7 +276,7 @@ console.log('OK  语音小窗作为遮挡区域，不能作为操控目标');
   assert.equal(result.samples[95 * 300 + 100], 0);
   assert.equal(api.state.calls.filter(c => c.includes('snapshot_display')).length, 1);
 }
-console.log('OK  全屏手势条、Dock 及未知上层区域仅局部遮挡，截图前后出现都能取图');
+console.log('OK  全屏手势条、Dock 底部遮罩及未知上层区域仅局部遮挡，截图前后出现都能取图');
 
 {
   const api = fixture();
@@ -209,8 +289,9 @@ console.log('OK  全屏手势条、Dock 及未知上层区域仅局部遮挡，�
   api.state.table = table.replace(app, app.replace('[ 1 1 0.5 0.5 ]', '[ 0.9 1 0.5 0.5 ]'));
   const shot = await api.captureScreen(5010, scope);
   assert.ok(shot.ok);
-  assert.ok(shot.left >= 400 && shot.left + shot.spanX <= 2200 && shot.spanX >= 1798,
-    '缩放后以 JPEG 像素向内取整，裁剪不可带入窗外内容');
+  fullScreen(shot);
+  assert.equal(shot.samples[300 * 45 + 35], 0, '缩放后的焦点区域以外不影响摘要');
+  assert.equal(shot.samples[300 * 45 + 45], 73);
 }
 console.log('OK  多进程、同应用弹窗、缩放和详情附加字段不再拦截');
 

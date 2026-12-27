@@ -8,6 +8,7 @@ const ALL_WINDOWS = WMS + "'-a'";
 const MAX_PIXELS = 16 * 1024 * 1024;
 const sensitive = /password|passcode|keyguard|screenlock|lockscreen|secureinput|securitydialog|pinentry|fingerprint|biometric|authdialog|permissionmanager|payment|wallet|密码|锁屏|支付|验证码/i;
 const background = /^SCB(?:ScenePanel|Desktop|Wallpaper)\d*$/;
+const systemBar = /^SCB(?:SmartDock|Dock|TaskBar|StatusBar|Launcher|AppCenter|AppLauncher|Recent|MultiTask|DesktopSwitcher|GlobalSearch)\d*$/i;
 const transparent = /^SCB(?:CompanionView|FormCenter|GestureBack|GestureNavBar)\d*$/;
 const fail = code => ({ ok: false, code });
 
@@ -44,12 +45,42 @@ function floating(row) {
     (row.pid === String(process.pid) || /^dshm(?:debug)?\d+$/i.test(row.name));
 }
 
-// 窗口表只负责定位与裁剪。上层外部窗口只遮住相交的像素，不按窗口名称拒绝整帧。
-function screenRegion(windows, bundlePid, header) {
+// Web 内容从窗口底部向上布局，电脑模式的原生标题栏不含在 CSS 视口内。
+// 只换算本机 DSHM 的真实按钮，不把整块侧栏或下方的系统 Dock 设为禁点区。
+function exitBoxes(rows, exitRect) {
+  if (!exitRect) return [];
+  const { left, top, right, bottom, vw, vh } = exitRect;
+  const boxes = [];
+  for (const r of rows) {
+    if (r.z < 0 || r.type !== '1' || floating(r) ||
+        (r.pid !== String(process.pid) && !/^dshm(?:debug)?\d*$/i.test(r.name))) continue;
+    const b = r.box;
+    const scale = Math.min((b.right - b.left) / vw, (b.bottom - b.top) / vh);
+    const box = clipped(b, {
+      left: Math.floor(b.left + left * scale) - 3, right: Math.ceil(b.left + right * scale) + 3,
+      top: Math.floor(b.bottom - (vh - top) * scale) - 3, bottom: Math.ceil(b.bottom - (vh - bottom) * scale) + 3,
+    });
+    if (box && !rows.some(w => w.z > r.z && w.display === r.display && w.type === '1' &&
+        w.box.left <= box.left && w.box.top <= box.top && w.box.right >= box.right && w.box.bottom >= box.bottom)) boxes.push(box);
+  }
+  return boxes;
+}
+
+function exitButtonRects(table, exitRect) {
+  return exitRect ? exitBoxes(table.split('\n').map(windowRow).filter(r => r?.display === '0'), exitRect) : [];
+}
+
+function screenRegion(windows, bundlePid, header, exitRect) {
   const focus = [...windows.matchAll(/^Focus window:[ \t]*(\d+)[ \t]*\r?$/gm)];
-  if (focus.length !== 1) return null;
-  const id = focus[0][1];
+  if (focus.length > 1) return null;
+  let id = focus[0]?.[1];
   const rows = windows.split('\n').map(windowRow).filter(Boolean);
+  if (!id || id === '0') {
+    const desktop = rows.filter(r => r.z >= 0 && /^SCBDesktop\d*$/.test(r.name));
+    if (bundlePid !== undefined || desktop.length !== 1 ||
+        rows.some(r => r.z >= 0 && r.type === '1' && !floating(r))) return null;
+    id = desktop[0].id;
+  }
   const hits = rows.filter(r => r.id === id);
   if (hits.length !== 1) return null;
   const win = hits[0], rect = win.box;
@@ -62,28 +93,31 @@ function screenRegion(windows, bundlePid, header) {
   const w = display ? Number(display[2]) : roots[0]?.box.right;
   const h = display ? Number(display[3]) : roots[0]?.box.bottom;
   if (!(w > 0 && h > 0 && w * h <= MAX_PIXELS)) return null;
-  const bounds = clipped(rect, { left: 0, top: 0, right: w, bottom: h });
+  const displayBounds = { left: 0, top: 0, right: w, bottom: h };
+  const bounds = clipped(rect, displayBounds);
   if (!bounds) return null;
-  const masks = [], balls = [];
+  const guards = exitBoxes(same, exitRect);
+  const masks = guards.slice(), balls = [];
   let keyboard = false;
   for (const r of same) {
-    if (r === win || background.test(r.name) || transparent.test(r.name)) continue;
+    if (r === win || background.test(r.name) || transparent.test(r.name) || systemBar.test(r.name)) continue;
     if (r.type === '2110' || /screenlock|lockscreen|keyguard/i.test(r.name)) return null;
     const ball = floating(r);
-    if (r.z < win.z && !ball) continue;
-    const box = clipped(r.box, bounds);
+    const box = clipped(r.box, displayBounds);
     if (!box) continue;
-    if ((r.type === '2105' && /^softKeyboard\d*$/.test(r.name)) ||
+    if (sensitive.test(r.name)) {
+      masks.push(box);
+    } else if ((r.type === '2105' && /^softKeyboard\d*$/.test(r.name)) ||
         (r.type === '2134' && r.name === 'SCBKeyboardPanel')) {
       keyboard = true;
-    } else if (ball || r.pid !== win.pid || sensitive.test(r.name)) {
+    } else if (ball || (r.z >= win.z && r.pid !== win.pid && r.type !== '1')) {
       masks.push(box);
       if (ball) balls.push(box);
     }
   }
   const geometry = [win.display, w, h, rect.left, rect.top, rect.right, rect.bottom,
     win.pid, win.mode, win.orientation].join(',');
-  return { id, w, h, rect, bounds, masks, balls, geometry, win, keyboard };
+  return { id, w, h, rect, bounds, displayBounds, masks, balls, guards, geometry, win, keyboard };
 }
 
 // 只从目标窗口详情确认归属及系统隐私位，坐标一律用窗口表计算。
@@ -134,16 +168,16 @@ function screenSamples(gray, region) {
 }
 
 function areaOf(region, request) {
-  if (request === undefined) return region.bounds;
+  if (request === undefined) return region.displayBounds;
   if (!request || !['left', 'top', 'right', 'bottom'].every(k => Number.isSafeInteger(request[k]))) return null;
-  const area = clipped(request, region.bounds);
+  const area = clipped(request, region.displayBounds);
   if (!area || Object.keys(area).some(k => request[k] !== area[k])) return null;
   return area;
 }
 
 function metadata(r, bundle) {
   return { ok: true, window: r.id, geometry: r.geometry, w: r.w, h: r.h, keyboard: r.keyboard,
-    ballRects: r.balls, ...(bundle ? { bundle } : {}) };
+    ballRects: r.balls, exitRects: r.guards, ...(bundle ? { bundle } : {}) };
 }
 
 function scopeCommand(bundle) {
@@ -173,11 +207,12 @@ function imageBuffer(encoded, limit) {
   return image;
 }
 
-// 物理像素到缩图内向取整，严格裁到本窗口。遮罩向外多盖一圈，以免压缩边缘留下残影。
-async function focusedJpeg(sharp, source, frame, area, width, height, masks) {
+// 整屏保持物理原点，只有主动放大才裁剪。遮罩向外多盖一圈，以免压缩边缘留下残影。
+async function screenJpeg(sharp, source, frame, area, width, height, masks) {
   const sx = width / frame.w, sy = height / frame.h;
   const left = Math.ceil(area.left * sx), top = Math.ceil(area.top * sy);
-  const dx = Math.floor(area.right * sx) - left, dy = Math.floor(area.bottom * sy) - top;
+  const dx = (area.right === frame.w ? width : Math.floor(area.right * sx)) - left;
+  const dy = (area.bottom === frame.h ? height : Math.floor(area.bottom * sy)) - top;
   if (dx < 4 || dy < 4) return null;
   const { data, info } = await source.extract({ left, top, width: dx, height: dy })
     .removeAlpha().toColourspace('srgb').raw().toBuffer({ resolveWithObject: true });
@@ -198,7 +233,7 @@ async function focusedJpeg(sharp, source, frame, area, width, height, masks) {
     left: x, top: y, spanX: Math.round((left + dx) / sx) - x, spanY: Math.round((top + dy) / sy) - y };
 }
 
-function createDeviceScreen({ runShell, loadSharp, observe }) {
+function createDeviceScreen({ runShell, loadSharp, getExitRect }) {
   async function shell(port, cmd, opts) {
     opts.signal?.throwIfAborted();
     const reply = await runShell(port, cmd, { ...opts, onDispatch: undefined });
@@ -214,7 +249,7 @@ function createDeviceScreen({ runShell, loadSharp, observe }) {
       scopeCommand(opts.bundle), opts);
     const [body, pid] = report.split(/^DSHM_PID\r?$/m);
     const [table, attached] = body.split(/^DSHM_DETAIL\r?$/m);
-    const frame = screenRegion(table, opts.bundle ? pid?.trim() || '' : undefined);
+    const frame = screenRegion(table, opts.bundle ? pid?.trim() || '' : undefined, undefined, getExitRect?.());
     if (!frame || (id && id !== frame.id && !followFocus)) return null;
     const detail = id === frame.id ? attached : await shell(port, detailCommand(frame.id), opts);
     return detail && safeWindow(frame, detail) ? frame : null;
@@ -223,21 +258,9 @@ function createDeviceScreen({ runShell, loadSharp, observe }) {
   async function read(port, opts, visual) {
     const sharp = loadSharp();
     if (typeof sharp !== 'function' || sharp.dshmSharpLoadError) return fail('screen_decoder');
-    // 整窗回图可以跟随导航后的新焦点。局部放大不能把旧窗口的坐标套到新窗口。
+    // 全屏回图包含系统任务栏和软键盘。验证仍只采样焦点窗口，不额外读取控件树。
     const before = visual ? await inspect(port, opts, opts.region === undefined) : null;
     if (visual && !before) return fail('screen_window');
-    // 系统键盘的 WMS 矩形可能占满整屏。仅在需要返回图片时定位可见应用区域，
-    // 排除键盘、候选词和覆盖部分。连续按键只检查应用窗口，不反复读取布局。
-    if (before?.keyboard) {
-      const layout = await observe?.(port, { ...opts, transient: true, includeWindow: true });
-      const window = layout?.window;
-      const bounds = /^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$/.exec(window?.bounds);
-      if (!layout?.ok || !window?.focused || window.id !== before.id || !bounds) return fail('screen_keyboard');
-      const [, left, top, right, bottom] = bounds.map(Number);
-      const visible = clipped(before.bounds, { left, top, right, bottom: bottom - 20 });
-      if (!visible || bottom >= before.bounds.bottom) return fail('screen_keyboard');
-      before.bounds = visible;
-    }
     const area = visual && areaOf(before, opts.region);
     if (visual && !area) return fail('screen_region');
     // 选择足够的物理分辨率，局部放大时增大源图。小图采样只读 300×200。
@@ -250,7 +273,7 @@ function createDeviceScreen({ runShell, loadSharp, observe }) {
     const reply = await shell(port, cmd, opts);
     const parts = reply.split(/^DSHM_(?:SAMPLE|WINDOWS|DETAIL|PID)\r?$/m);
     if (parts.length !== 3 + Number(visual) + Number(!!opts.bundle)) return fail('screen_capture');
-    const frame = screenRegion(parts[2], opts.bundle ? parts.at(-1).trim() : undefined, parts[0]);
+    const frame = screenRegion(parts[2], opts.bundle ? parts.at(-1).trim() : undefined, parts[0], getExitRect?.());
     if (!frame || (visual && (frame.id !== before.id || frame.geometry !== before.geometry || frame.keyboard !== before.keyboard ||
         !safeWindow(frame, parts[3])))) return fail('screen_window');
     const image = imageBuffer(parts[1], limit);
@@ -270,7 +293,7 @@ function createDeviceScreen({ runShell, loadSharp, observe }) {
       r.left === b.left && r.top === b.top && r.right === b.right && r.bottom === b.bottom)));
     const sample = screenSamples(data, frame);
     if (!visual) return sample;
-    const crop = await focusedJpeg(sharp, source, frame, area, width, height, frame.masks);
+    const crop = await screenJpeg(sharp, source, frame, area, width, height, frame.masks);
     opts.signal?.throwIfAborted();
     if (!crop) return fail('screen_region');
     // 小窗口可能不够提取变化摘要，仍可正常查看 JPEG。
@@ -306,4 +329,4 @@ function swipeBounds(table) {
   return desktops.length === 1 ? desktops[0].box : undefined;
 }
 
-module.exports = { createDeviceScreen, validBundleFilter, swipeBounds, ALL_WINDOWS };
+module.exports = { createDeviceScreen, validBundleFilter, swipeBounds, exitButtonRects, ALL_WINDOWS };

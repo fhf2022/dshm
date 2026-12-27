@@ -165,6 +165,7 @@ function createVision(io) {
       const focus = await io.focusScreen(port, { ...options, window: frame.window });
       signal.throwIfAborted();
       if (!sameWindow(frame, focus)) return 'window_changed';
+      if (covered(op, focus.exitRects) || covered(op, frame.exitRects)) return 'realtime_exit';
       if (covered(op, focus.ballRects)) {
         const r = focus.ballRects.find(rect => covered(op, [rect]));
         blocked({ contains: () => true }, r.left, r.top);

@@ -340,6 +340,8 @@ async function visualCall(ctx, action, args, exec) {
   if (!image) {
     if (reason === 'screen_window' && !receipt.action_sent) {
       receipt.screen = '当前窗口无法截图。可直接 device_launch、device_key，或用 device_observe 读取控件后 device_tap，不要重复截图。';
+    } else if (reason === 'realtime_exit') {
+      receipt.screen = '此处是实时操控退出按钮，未点击。请看全屏重新定位，系统任务栏在应用窗口外。';
     } else if (reason === 'invalid_plan') {
       const step = Number.isSafeInteger(result.step) ? '第' + result.step + '步' : '';
       receipt.screen = step + (result.issue === 'stroke_format'
@@ -365,7 +367,7 @@ function registerVisionTools(ctx) {
   const edge = { ...integer, required: true };
   ctx.tools.register(defineTool({
     name: 'device_screen',
-    description: '查看当前窗口。普通截图传 {}。仅放大时传上张图的 frameId 和 region。',
+    description: '查看全屏，含桌面与系统任务栏。普通截图传 {}。放大时传上张图的 frameId 和 region。',
     parameters: {
       frameId: { type: 'string' },
       wait_ms: { type: 'integer', description: '仅加载时用，最小取图间隔 0–3000 毫秒' },
@@ -380,7 +382,7 @@ function registerVisionTools(ctx) {
       const r = args.region;
       if ((frameId || r) && (!r || !frameId ||
           r.left < 0 || r.top < 0 || r.left >= r.right || r.top >= r.bottom)) {
-        return failText(new Error('放大需同时传 frameId 和有效 region，查看焦点窗口请传空对象'));
+        return failText(new Error('放大需同时传 frameId 和有效 region，查看全屏请传空对象'));
       }
       return visualCall(ctx, 'screen', { ...args, frameId }, exec);
     },
@@ -606,6 +608,19 @@ function apply(ctx) {
       try {
         const result = await call('input', { text: args.text }, exec);
         return okText(`已输入文本\n${String(result.output || '').trim()}`);
+      } catch (error) { return failText(error); }
+    },
+  }));
+
+  ctx.tools.register(defineTool({
+    name: 'device_apps',
+    description: '查本机已安装应用。传近似名或包名片段找候选，留空列全部名称。不会启动。',
+    parameters: { query: { type: 'string' } },
+    output,
+    async execute(args, exec) {
+      try {
+        const result = await call('apps', { query: args.query }, exec);
+        return okText(result.output);
       } catch (error) { return failText(error); }
     },
   }));

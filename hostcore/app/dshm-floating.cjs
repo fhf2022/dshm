@@ -169,6 +169,7 @@ function registerFloatingBall(ctx, options) {
   }
   function exitRealtime() {
     realtime = false;
+    opts.setExitRect?.(undefined);
     clearTimeout(nativeDeadline);
     nativeDeadline = undefined;
     voice?.reset();
@@ -271,10 +272,19 @@ function registerFloatingBall(ctx, options) {
           let body = '';
           for await (const chunk of request) {
             body += chunk;
-            if (body.length > 256) return sendJson(response, 413, { ok: false });
+            if (body.length > 512) return sendJson(response, 413, { ok: false });
           }
           let data;
           try { data = JSON.parse(body); } catch { return sendJson(response, 400, { ok: false }); }
+          const box = data?.exitRect;
+          if (box !== undefined && (!['left', 'top', 'right', 'bottom', 'vw', 'vh'].every(k => Number.isSafeInteger(box?.[k])) ||
+              box.left < 0 || box.top < 0 || box.right <= box.left || box.bottom <= box.top ||
+              box.right > box.vw || box.bottom > box.vh)) return sendJson(response, 400, { ok: false });
+          if (box && data.enabled === undefined) {
+            // 页面布局同步不能重新开启已经关闭的录音，也不能改绑聊天。
+            if (realtime) opts.setExitRect?.(box);
+            return sendJson(response, 200, { ok: true, available: true, enabled: realtime });
+          }
           if (typeof data?.enabled !== 'boolean') return sendJson(response, 400, { ok: false });
           if (data.enabled) {
             if (typeof data.sessionId !== 'string' || !/^[\w-]{1,128}$/.test(data.sessionId)) {
@@ -283,6 +293,7 @@ function registerFloatingBall(ctx, options) {
             if (!voice.bind(data.sessionId, state.running.has(data.sessionId))) {
               return sendJson(response, 409, { ok: false, error: '请先退出其他聊天的实时操控' });
             }
+            if (box) opts.setExitRect?.(box);
             realtime = true;
             refreshRealtime();
           }

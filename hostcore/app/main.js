@@ -10093,6 +10093,7 @@ async function start() {
   /* 悬浮球（闪控球）状态服务（2026-12-07）：/dshm-floating/api/*。 */
   try {
     floatingBall.registerFloatingBall(ctx, { home: HOME_DIR, diag, takeBallMove: tabletControl?.takeBallMove,
+      setExitRect: tabletControl?.setExitRect,
       holdSpeech: process.env.DSHM_ENTRY_MODULE === 'tablet' ? tabletControl?.holdSpeech : undefined });
   } catch (e) {
     diag('悬浮球：注册异常 ' + String(e && e.message ? e.message : e));

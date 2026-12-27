@@ -17,9 +17,15 @@ const makeBridge = new Function('AppStorage', 'return ' + stripTypeScriptTypes('
 const mainRow = (id, extra = {}) => ({ id, retainedBy: { mainView: 1 }, blank: false, ...extra });
 const recent = { id: 'session-recent', retainedBy: { recentViews: 1 }, blank: false };
 const posts = page => page.requests.filter(r => r.method === 'POST').map(r => r.body);
+const exitRect = { left: 8, top: 710, right: 232, bottom: 748, vw: 1024, vh: 768 };
+const opening = sessionId => ({ enabled: true, sessionId, exitRect });
 
 async function mount({ hostname = '127.0.0.1', available = true, status = 200, trusted = true, activeHostId } = {}) {
-  const window = Object.assign(new EventTarget(), { location: { hostname } });
+  const window = Object.assign(new EventTarget(), { location: { hostname }, innerWidth: 1024, innerHeight: 768 });
+  const document = new EventTarget();
+  const box = { left: 7.9, top: 710.2, right: 232.2, bottom: 747.8 };
+  const button = { isConnected: true, getBoundingClientRect: () => box };
+  const delays = new Set(), observers = new Set();
   const hooks = [], requests = [], timers = new Set();
   const host = { enabled: false, status };
   let byId;
@@ -66,23 +72,42 @@ async function mount({ hostname = '127.0.0.1', available = true, status = 200, t
   runInNewContext(source, {
     __DSHM_BRIDGES__: bridge,
     __DSHM_HOST_TRANSPORT__: { activeHostId },
-    window, document: new EventTarget(), AbortController, setTimeout, clearTimeout,
+    window, document, AbortController,
+    ResizeObserver: class {
+      constructor(callback) { this.callback = callback; }
+      observe(node) { assert.equal(node, button); observers.add(this.callback); }
+      disconnect() { observers.delete(this.callback); }
+    },
+    setTimeout(fn) { delays.add(fn); return fn; },
+    clearTimeout(fn) { delays.delete(fn); },
     setInterval(fn) { timers.add(fn); return fn; },
     clearInterval(fn) { timers.delete(fn); },
-    async fetch(url, { method, mode, body }) {
+    async fetch(url, { method, mode, body, headers }) {
       requests.push({ url, method, mode, body: body && JSON.parse(body) });
       if (method === 'POST') {
+        assert.equal(headers['Content-Type'], 'application/json');
         const desired = JSON.parse(body).enabled;
-        actions.push(['post', desired]);
-        if (host.status === 200) host.enabled = desired;
+        if (typeof desired === 'boolean') {
+          actions.push(['post', desired]);
+          if (host.status === 200) host.enabled = desired;
+        }
       }
       return Response.json({ ok: true, available, enabled: host.enabled }, { status: host.status });
     },
   });
-  function render(wide = true) { cursor = 0; return Footer({ wide }); }
+  function render(wide = true) {
+    cursor = 0;
+    const node = Footer({ wide });
+    if (node) node.props.ref.current = button;
+    return node;
+  }
+  async function settle() {
+    for (const fn of [...delays]) { delays.delete(fn); fn(); }
+    await flush();
+  }
   assert.equal(render(), null, '确认可用前不能展示入口');
   await flush();
-  return { render, host, requests, timers, window, actions, select };
+  return { render, host, requests, timers, window, actions, select, document, box, button, observers, delays, settle };
 }
 
 const { render, host, requests, timers, window, actions, select } = await mount();
@@ -126,7 +151,7 @@ await flush();
 assert.equal(render().props['aria-pressed'], false);
 assert.equal(timers.size, 0);
 assert.deepEqual(requests.filter(r => r.method === 'POST').map(r => r.body),
-  [{ enabled: true, sessionId: 'session-current' }, { enabled: false }, { enabled: true, sessionId: 'session-blank' }]);
+  [opening('session-current'), { enabled: false }, opening('session-blank')]);
 assert.ok(requests.every(r => r.url === endpoint && r.mode === 'same-origin'));
 console.log('OK  外部退出自动同步并停止轮询，全程未写普通悬浮球设置');
 
@@ -144,7 +169,7 @@ for (const rows of [
   assert.equal(page.timers.size, 0);
   page.select(mainRow('session-retry'));
   await page.render().props.onClick();
-  assert.deepEqual(posts(page), [{ enabled: true, sessionId: 'session-retry' }], '选中普通会话后一次点击即可重试');
+  assert.deepEqual(posts(page), [opening('session-retry')], '选中普通会话后一次点击即可重试');
   assert.deepEqual(page.actions, [['post', true], ['dshRealtimeMicBlocked', false]]);
 }
 const refused = await mount();

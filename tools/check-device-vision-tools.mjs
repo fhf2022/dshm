@@ -221,6 +221,14 @@ try {
   assert.equal(request.action, 'launch');
   assert.equal(request.bundle, '绘图');
   assert.match(launched.text, /test\.drawing/);
+  const choices = await run('device_apps', { query: '连文件' }, { ok: true, output: '"联文件"（demo.linkfiles）' });
+  assert.equal(request.action, 'apps');
+  assert.equal(request.query, '连文件');
+  assert.match(choices.text, /联文件/);
+  const protectedClick = await run('device_actions', args, {
+    ok: true, reason: 'realtime_exit', executed: 0, total: 1, action_sent: false,
+  });
+  assert.match(JSON.parse(protectedClick.text).screen, /退出按钮.*系统任务栏/);
   const noPicture = await run('device_actions', args, {
     ok: true, action_sent: true, executed: 1, total: 4, reason: 'input_unknown',
   });

@@ -406,27 +406,47 @@ window.__ModuleLoader__.load({
 				return current.id;
 			}
 
+			// 按钮和视口统一使用 CSS 像素，只报当前屏内可见部分。
+			function realtimeExitRect(button) {
+				if (document.hidden || !button?.isConnected) return;
+				const box = button.getBoundingClientRect();
+				const vw = window.innerWidth, vh = window.innerHeight;
+				if (![box.left, box.top, box.right, box.bottom, vw, vh].every(Number.isFinite)) return;
+				const left = Math.max(0, Math.round(box.left)), top = Math.max(0, Math.round(box.top));
+				const right = Math.min(vw, Math.round(box.right)), bottom = Math.min(vh, Math.round(box.bottom));
+				if (right > left && bottom > top) return { left, top, right, bottom, vw, vh };
+			}
+
 			function RealtimeFooter({ wide }) {
 				const [enabled, setEnabled] = React.useState(null);
 				const [busy, setBusy] = React.useState(false);
 				const [error, setError] = React.useState('');
 				const pending = React.useRef(null);
-				const request = async (next) => {
+				const button = React.useRef(null);
+				const reported = React.useRef('');
+				const request = async (next, layoutOnly = false) => {
 					const writing = typeof next === 'boolean';
 					if (pending.current) {
 						if (!writing || pending.current.writing) return;
 						pending.current.controller.abort();
 					}
+					const exitRect = (writing ? next : enabled) ? realtimeExitRect(button.current) : undefined;
+					const moved = exitRect && JSON.stringify(exitRect) !== reported.current;
+					if (layoutOnly && !moved) return;
 					const controller = new AbortController();
 					pending.current = { writing, controller };
 					if (writing) setBusy(true);
 					if (next === false) blockRealtimeMic(true);
 					const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 					try {
+						if (next && !exitRect) throw new Error('请先显示侧栏中的实时操控按钮，再重试');
+						const data = writing
+							? (next ? { enabled: true, sessionId: realtimeSessionId(), exitRect } : { enabled: false })
+							: (moved ? { exitRect } : undefined);
 						const response = await fetch('/dshm-floating/api/realtime', {
-							method: writing ? 'POST' : 'GET', cache: 'no-store', mode: 'same-origin',
-							headers: writing ? { 'Content-Type': 'application/json' } : undefined,
-							body: writing ? JSON.stringify({ enabled: next, sessionId: next ? realtimeSessionId() : undefined }) : undefined,
+							method: data ? 'POST' : 'GET', cache: 'no-store', mode: 'same-origin',
+							headers: data ? { 'Content-Type': 'application/json' } : undefined,
+							body: JSON.stringify(data),
 							signal: controller.signal,
 						});
 						const result = response.status === 404 ? { available: false } : await response.json();
@@ -435,6 +455,8 @@ window.__ModuleLoader__.load({
 						if (!response.ok || !result.ok || result.available !== true || typeof result.enabled !== 'boolean') {
 							throw new Error(result.error || result.message || '无法确认实时操控状态，请重试');
 						}
+						if (!result.enabled) reported.current = '';
+						else if (data?.exitRect) reported.current = JSON.stringify(data.exitRect);
 						if (next === true && result.enabled) blockRealtimeMic(false);
 						setEnabled(result.enabled);
 						setError('');
@@ -466,15 +488,30 @@ window.__ModuleLoader__.load({
 				// 置顶窗的退出按钮不抢焦点，不能只依赖 focus 刷新开启状态。
 				React.useEffect(() => {
 					if (!enabled) return;
+					// 收展动画和窗口调整结束后合并上报；仅位置变化则由原有轮询兜底。
+					let delay;
+					const resize = () => {
+						clearTimeout(delay);
+						delay = setTimeout(() => void request(undefined, true), 120);
+					};
+					const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(resize) : null;
+					if (button.current) observer?.observe(button.current);
+					window.addEventListener('resize', resize);
+					resize();
 					const timer = setInterval(() => { if (!document.hidden) void request(); }, 1200);
-					return () => clearInterval(timer);
-				}, [enabled]);
+					return () => {
+						clearInterval(timer);
+						clearTimeout(delay);
+						window.removeEventListener('resize', resize);
+						observer?.disconnect();
+					};
+				}, [enabled, wide]);
 				if (enabled === null && !error) return null;
 				const action = enabled ? '退出实时操控' : '开启实时操控';
 				const label = error && !enabled ? '重试实时操控' : action;
 				const hint = enabled ? '退出实时操控并停止收音' : '在当前聊天开启实时操控，持续收音，每句话识别完成后自动发送';
 				return jsx('button', {
-					type: 'button', className: 'dshm-realtime', disabled: busy,
+					ref: button, type: 'button', className: 'dshm-realtime', disabled: busy,
 					'data-rail': wide ? undefined : '', 'aria-pressed': enabled ?? undefined,
 					'aria-label': label, title: error || hint, 'aria-description': error || hint,
 					onClick: () => request(enabled === null ? undefined : !enabled),

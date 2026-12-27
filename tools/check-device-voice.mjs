@@ -241,7 +241,9 @@ async function checkFirstCommand() {
 }
 
 try {
+  let guard;
   const ball = registerFloatingBall(ctx, {
+    setExitRect: value => { guard = value; },
     home, diag: line => logs.push(line),
     holdSpeech(sid) { holds.push(sid); return () => releases.push(sid); },
   });
@@ -282,7 +284,14 @@ try {
   assert.equal((await api('realtime')).enabled, false);
   assert.equal(transcriptions.length, 0);
   unload();
-  await realtime(true);
+  const exitRect = { left: 8, top: 805, right: 250, bottom: 843, vw: 1536, vh: 910 };
+  await api('realtime', { exitRect }, 200, local);
+  assert.equal(guard, undefined, '迟到的布局变化不能激活实时操控');
+  await api('realtime', { enabled: true, sessionId: session, exitRect }, 200, local);
+  assert.deepEqual(guard, exitRect);
+  await api('realtime', { exitRect: { ...exitRect, right: 9000 } }, 400, local);
+  await api('realtime', { exitRect: { ...exitRect, right: 48 } }, 200, local);
+  assert.equal(guard.right, 48);
   await api('realtime', { enabled: true, sessionId: other }, 409, local);
   assert.equal((await status()).enabled, true);
   assert.equal((await status()).voiceTarget, undefined, '插件未载入时不开放语音入口');
@@ -440,6 +449,7 @@ try {
   assert.equal((await status()).voiceTarget, current);
   assert.equal(JSON.parse(readFileSync(ball.settingsFile, 'utf8')).realtime, undefined, '实时操控不持久化');
   await realtime(false);
+  assert.equal(guard, undefined);
   assert.deepEqual(cancels, [{ sessionId: session }], '退出不取消其他入口发起的任务');
   assert.equal((await status()).enabled, true, '退出实时操控应保留普通悬浮球');
   assert.equal((await status()).voiceTarget, undefined);

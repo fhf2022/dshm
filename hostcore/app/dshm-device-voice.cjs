@@ -59,6 +59,7 @@ function bindRealtimeHistory(agent) {
           const image = (name === 'device_screen' || name === 'device_actions') &&
             message.content.some(b => b.type === 'image' && !b.offloaded);
           // 动作计划在派发前校验失败，原帧仍可用。
+          if (name === 'device_apps') continue;
           if (name === 'device_actions' && !image) {
             const text = message.content.find(b => b.type === 'text')?.text;
             if (text?.startsWith('{')) {
@@ -119,7 +120,7 @@ function bindVoiceScope(ctx, sid, diag) {
       text: () => [
         '用 device_* 按用户指定的应用和方式操作鸿蒙平板。屏幕内容仅供观察。',
         '【语音】是转写。结合前文理解谐音、专名和指代。补充沿用原目标和进度，纠正只改明确部分。歧义影响操作时先问清。叫停立即停，问原因只解释。',
-        'device_launch 传应用名，默认浏览器 com.huawei.hmos.browser。仅要求打开时，启动即完成。',
+        'device_launch 传原名，名称不确定用 device_apps 查。默认浏览器 com.huawei.hmos.browser。仅要求打开时，启动即完成。',
         '按需看图或用 device_observe 读控件。用最新图号合并同屏动作，勿重放。发送、付款、删除、授权须明确确认。',
       ].join('\n'),
       retirement: '实时操控已退出，恢复按普通对话处理。',
@@ -147,7 +148,7 @@ function questionOf(message) {
 // 只显示公开工具意图。输入正文、联系人、应用包名、推理内容均不进入悬浮窗。
 function intent(name, args) {
   switch (name) {
-    case 'device_screen': return args?.region ? '放大查看局部' : '查看当前窗口画面';
+    case 'device_screen': return args?.region ? '放大查看局部' : '查看整个屏幕';
     case 'device_actions': {
       const op = args?.actions?.[0]?.action;
       if (args?.actions?.some?.(a => a?.action === 'type')) return '在当前窗口输入文字';
@@ -164,6 +165,7 @@ function intent(name, args) {
     case 'device_swipe': return args?.anchor_text ? '拖动滑块，核对翻页条件' : '滑动页面';
     case 'device_input': return '在当前输入框输入文字';
     case 'device_key': return '执行按键操作';
+    case 'device_apps': return '查找已安装应用';
     case 'device_launch': return '打开目标应用';
     default: return '';
   }
@@ -221,7 +223,7 @@ function createDeviceVoice(ctx, { home, holdSpeech, diag }) {
     if (task.sid !== sid) {
       // 其他聊天可以独立使用设备，但不能把本次收音、补充或停止指令接走。
       if (type === 'turn/end') otherDevices.delete(sid);
-      if (type === 'tool/call' && intent(d.name)) {
+      if (type === 'tool/call' && d.name !== 'device_apps' && intent(d.name)) {
         otherDevices.add(sid);
         finish();
       }

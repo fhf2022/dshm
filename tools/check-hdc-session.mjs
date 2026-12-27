@@ -31,7 +31,14 @@ const commands = [];
       readFileSync: file => file.endsWith('host-ready.json') ? '{"token":"mock-local"}' : '5010',
     };
     if (name === './dshm-device-fast.cjs') return { createDeviceFast: () => ({
-      async run(port, body) { calls.push({ port, body }); return { ok: true }; },
+      async run(port, body, _opts, _response, ordinary) {
+        calls.push({ port, body });
+        if (body.action === 'apps') return ordinary({ session: { async exec(_, command) {
+          assert.equal(command, 'bm dump -a -l');
+          return { ok: true, output: JSON.stringify([{ label: '联文件', bundleName: 'test.files' }]) };
+        } } });
+        return { ok: true };
+      },
     }) };
     return sandbox.require(name);
   } };
@@ -68,6 +75,12 @@ const commands = [];
   assert.equal(over.body.code, 'request_too_large');
   assert.equal(over.body.action_sent, false);
   assert.equal(calls.length, 2, '认证失败或超限不派发');
+  const list = await post([JSON.stringify({ action: 'apps' })]);
+  assert.equal(list.status, 200);
+  assert.equal(list.body.output, '"联文件"');
+  const search = await post([JSON.stringify({ action: 'apps', query: '连文件' })]);
+  assert.equal(search.status, 200);
+  assert.equal(search.body.output, '"联文件"（test.files）');
   console.log('OK  工具入口完整接收长轨迹与跨块中文，超过 1 MiB 不派发');
 }
 {
@@ -302,10 +315,11 @@ const success = { ok: true, output: 'start ability successfully.' };
     emit('tool/call', { name: 'device_' + action, callId });
     const result = await fast.run(port, { action, ...args, origin: { sessionId: sid, callId } }, {}, null,
       opts => action === 'launch' ? hdc.launch(port, args.bundle, undefined, opts) :
-        hdc[action](port, action === 'key' ? args.name : args, opts));
+        hdc[action](port, action === 'key' ? args.name : action === 'apps' ? args.query : args, opts));
     assert.equal(result.ok, true, action);
     assert.deepEqual(commands.splice(0), expected);
   }
+  await check('apps', { query: '绘' }, ['bm dump -a -l']);
   await check('launch', { bundle: '绘图' }, ['bm dump -a -l', query, start + ' -a ' + main]);
   for (const name of ['Back', 'Home']) await check('key', { name }, ['uitest uiInput keyEvent ' + name]);
   await check('tap', { x: 90, y: 160 }, ['uitest uiInput click 90 160']);
@@ -318,11 +332,63 @@ const success = { ok: true, output: 'start ability successfully.' };
   fast.close();
   console.log('OK  改口后按名启动 2 读 1 写，返回/桌面/坐标手势直接派发，横屏和分窗方向滑动仅查询一次窗口');
 }
+// 清单只读、按需查询。模型只得到名称和必要的包名，不能把近似命中当作启动授权。
+{
+  const file = { label: '联文件', bundleName: 'demo.linkfiles', private: 'hidden-metadata' };
+  const rows = [file, file, { label: '同名', bundleName: 'demo.one' },
+    { label: '同 名', bundleName: 'demo.two' }, { label: '失效', bundleName: 'bad.example;cmd' },
+    { label: '  ', bundleName: 'test.empty' }, { label: '含"号\n新行', bundleName: 'test.newline' },
+    { label: 'Browser Pro', bundleName: 'org.product.webclient' },
+    ...Array.from({ length: 9 }, (_, i) => ({ label: '文件助手' + i, bundleName: 'test.tools' + i }))];
+  const commands = [], writes = [];
+  const session = { async exec(_, command, opts) {
+    commands.push(command);
+    opts.onDispatch?.();
+    if (command === 'bm dump -n demo.linkfile') return { ok: true, output: 'error: failed to get information' };
+    assert.equal(command, 'bm dump -a -l');
+    return { ok: true, output: JSON.stringify(rows) + '\0' };
+  } };
+  const options = { session, onDispatch: () => writes.push(commands.at(-1)) };
+  async function find(query) {
+    const count = commands.length;
+    const reply = await hdc.apps(port, query, options);
+    assert.equal(reply.ok, true);
+    assert.equal(commands.length, count + 1);
+    return reply.output;
+  }
+  const all = await find();
+  assert.equal(all.match(/联文件/g).length, 1);
+  assert.match(all, /"同名"（demo.one、demo.two）/);
+  assert.match(all, /文件助手8/);
+  assert.ok(all.includes('"含\\"号 新行"'));
+  assert.doesNotMatch(all, /失效|demo.linkfiles|hidden-metadata|test\.|org\.|\n/);
+  rows.push({ label: '刚安装', bundleName: 'test.newapp' });
+  assert.match(await find('   '), /刚安装/);
+  for (const word of ['连文件', '联件', '联件文', 'LINKfi', 'demo.linkfiles']) {
+    assert.match(await find(word), /^"联文件"（demo\.linkfiles）/);
+  }
+  assert.match(await find('ＢＲＯＷＳＥＲ pro'), /^"Browser Pro"（org.product.webclient）/);
+  assert.equal((await find('文件')).match(/（/g).length, 6);
+  assert.match(await find('$(echo 假包);exit'), /未找到/);
+  assert.equal((await hdc.apps(port, {}, options)).ok, false);
+  for (const word of ['连文件', 'demo.linkfile', '同名', 'linkfiles']) {
+    const reply = await hdc.launch(port, word, undefined, options);
+    assert.equal(reply.ok, false);
+    assert.match(reply.error, /未启动.*确认/);
+    assert.match(reply.error, word === '同名' ? /demo\.one.*demo\.two/ : /联文件.*demo\.linkfiles/);
+  }
+  assert.deepEqual(writes, []);
+  rows.length = 0;
+  assert.match(await find(''), /未返回/);
+  console.log('OK  本机应用清单按需读取，显示名去重、重名消歧、包名片段和错字仅提示候选');
+}
 // 显示名来自用户，包名来自设备。只允许把已核实的包名传给 shell。
 for (const [label, apps, expected] of [
   ['示例 应用', [{ label: '示例应用', bundleName: bundle }], true],
   ['APP', [{ label: 'App', bundleName: bundle }, { label: 'Other App', bundleName: 'demo.other' }], true],
   ['华为浏览器', [{ label: '浏览器', bundleName: 'com.other.browser' }], false],
+  ['华为浏览器', [{ label: '浏览器', bundleName: 'com.huawei.first' },
+    { label: '浏览器', bundleName: 'com.huawei.second' }], false],
   ['华为浏览器', [{ label: '浏览器', bundleName: 'com.huawei.hmos.browser' },
     { label: '华为浏览器', bundleName: bundle }], true],
   ['示例', [{ label: '示例应用', bundleName: bundle }], false],
