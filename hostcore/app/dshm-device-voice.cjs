@@ -94,7 +94,7 @@ function bindRealtimeHistory(agent) {
   } catch { /* 没有可替换的方法时仍保留语音和工具限制。 */ }
 }
 
-// 平板语音只改变自己创建的 Agent。工具声明和系统提示都由原 DSH 作用域管理。
+// 只在绑定会话实际取用语音的这一轮，临时调整该 Agent 的工具和提示。
 function bindVoiceScope(ctx, sid, diag) {
   const agent = (ctx.get?.('agents') || ctx.agents)?.get(sid);
   if (!agent?.ctx?.tools || !agent.ctx.systemPrompt) return null;
@@ -169,13 +169,33 @@ function intent(name, args) {
   }
 }
 
-function createDeviceVoice(ctx, { home, workspace, holdSpeech, diag }) {
-  const tasks = new Map();
-  const scopes = new Map();
-  // 待命时只有本机绑定标识。听到第一句有效指令才创建对话，静音不会新增空会话。
-  const idle = () => ({ sid: '', key: randomUUID(), title: '等待指令', hint: '直接说出要做的事' });
-  let recent = idle(), speech;
-  let linked;
+function createDeviceVoice(ctx, { home, holdSpeech, diag }) {
+  const otherDevices = new Set();
+  let bound, speech, linked;
+  function bind(sid, running = false) {
+    if (bound) return bound.sid === sid;
+    const agent = (ctx.get?.('agents') || ctx.agents)?.get(sid);
+    running ||= agent?.status === 'running';
+    bound = { sid, key: randomUUID(), pending: new Set(), running,
+      title: running ? '正在处理指令' : '等待指令', hint: running ? '可以随时补充' : '直接说出要做的事' };
+    return true;
+  }
+  function releaseScope(task) {
+    try { task.dispose?.(); } catch { diag?.('device-voice scope=already_disposed'); }
+    task.dispose = undefined;
+  }
+  // DSH 在取出消息后才冻结本步工具。排队的语音不能提前改变正在执行的普通对话。
+  ctx.on('agent/inbox/claimed', ({ agent, message }) => {
+    const task = bound;
+    if (!task || agent.id !== task.sid) return;
+    const ours = task.pending.delete(message.source?.rpcId);
+    if (task.firstClaim) {
+      task.owned = ours;
+      task.firstClaim = false;
+    }
+    if (!ours || task.dispose) return;
+    task.dispose = bindVoiceScope(ctx, task.sid, diag);
+  });
   function nativeInput() {
     // 常听仅选择 DSHM 的端侧语音输入插件，不能把环境录音自动改发到云端。
     try {
@@ -186,9 +206,7 @@ function createDeviceVoice(ctx, { home, workspace, holdSpeech, diag }) {
     return null;
   }
   function target() {
-    if (tasks.size > 1) return null;
-    if (tasks.size === 1) return tasks.values().next().value;
-    return recent;
+    return otherDevices.size ? undefined : bound;
   }
   function finish(ticket = speech) {
     if (!ticket || ticket !== speech) return;
@@ -198,16 +216,26 @@ function createDeviceVoice(ctx, { home, workspace, holdSpeech, diag }) {
     ticket.release();
   }
   function event(sid, type, d) {
-    let task = tasks.get(sid);
-    if (type === 'turn/start' && recent?.sid === sid) {
-      task = recent;
-      tasks.set(sid, task);
-      recent = undefined;
+    const task = bound;
+    if (!task) return;
+    if (task.sid !== sid) {
+      // 其他聊天可以独立使用设备，但不能把本次收音、补充或停止指令接走。
+      if (type === 'turn/end') otherDevices.delete(sid);
+      if (type === 'tool/call' && intent(d.name)) {
+        otherDevices.add(sid);
+        finish();
+      }
+      return;
+    }
+    if (type === 'turn/start') {
+      task.running = true;
+      task.firstClaim = true;
+      task.owned = false;
       task.question = '';
       task.unstable = false;
       task.title = '正在处理指令';
       task.hint = '可以随时补充';
-    } else if (task && type === 'assistant/message' && task.fromVoice) {
+    } else if (type === 'assistant/message' && task.dispose) {
       task.question = questionOf(d.message);
     } else if (type === 'tool/call') {
       let args = d.arguments;
@@ -216,48 +244,41 @@ function createDeviceVoice(ctx, { home, workspace, holdSpeech, diag }) {
       }
       const action = intent(d.name, args);
       if (!action) return;
-      if (!task) {
-        task = recent?.sid === sid ? recent : { sid, key: randomUUID() };
-        tasks.set(sid, task);
-        recent = undefined;
-      }
+      task.running = true;
       task.title = action;
       task.unstable = false;
       task.call = d.callId;
       task.hint = '正在操作平板';
-      if (speech && target()?.key !== speech.key) finish();
-    } else if (task && type === 'tool/result' && d.message?.source?.callId === task.call) {
+    } else if (type === 'tool/result' && d.message?.source?.callId === task.call) {
       task.unstable = d.message.content?.some(part => part.type === 'text' &&
         part.text?.startsWith('[stale_target_exhausted]')) === true;
       if (task.unstable) {
         task.title = '目标不稳定，未点击';
         task.hint = '已停止重试，可以继续说';
       } else task.hint = '正在核对结果';
-    } else if (task && type === 'approval/asked') {
+    } else if (type === 'approval/asked') {
       task.title = '有操作需要确认';
       task.hint = '请在原会话中审批';
-    } else if (task && type === 'agent/inbox/spliced' && d.target === 'next-step' &&
+    } else if (type === 'agent/inbox/spliced' && d.target === 'next-step' &&
         d.inserted?.some(m => m.source?.kind === 'user')) {
       task.title = '已收到补充指令';
       task.hint = '等待新指令生效';
-    } else if (task && type === 'user/message' && d.source?.kind === 'user') {
+    } else if (type === 'user/message' && d.source?.kind === 'user') {
       task.unstable = false;
       task.title = '按新指令重新判断';
       task.hint = '已停止旧操作';
-    } else if (type === 'turn/end' && task) {
-      tasks.delete(sid);
-      if (tasks.size === 0) {
-        recent = task;
-        if (task.unstable) {
-          diag?.('device-voice turn=unstable_target');
-          return;
-        }
-        const question = d.reason?.kind === 'completed' && task.question;
-        task.title = question || (d.reason?.kind === 'error' ? '操作遇到问题' : '本轮已结束');
-        task.hint = question ? '直接说出补充指令' : '可继续补充指令';
-        if (task.fromVoice) diag?.('device-voice turn=' + (question ? 'question' :
-          d.reason?.kind === 'completed' ? 'completed' : d.reason?.kind === 'aborted' ? 'aborted' : 'other'));
+    } else if (type === 'turn/end') {
+      task.running = false;
+      releaseScope(task);
+      if (task.unstable) {
+        diag?.('device-voice turn=unstable_target');
+        return;
       }
+      const question = d.reason?.kind === 'completed' && task.question;
+      task.title = question || (d.reason?.kind === 'error' ? '操作遇到问题' : '本轮已结束');
+      task.hint = question ? '直接说出补充指令' : '可继续补充指令';
+      diag?.('device-voice turn=' + (question ? 'question' :
+        d.reason?.kind === 'completed' ? 'completed' : d.reason?.kind === 'aborted' ? 'aborted' : 'other'));
     }
   }
   function authorized(req) {
@@ -271,7 +292,7 @@ function createDeviceVoice(ctx, { home, workspace, holdSpeech, diag }) {
   }
   function status() {
     const task = target();
-    if (!task) return tasks.size > 1 ? { deviceIntent: '多个会话正操作平板', deviceHint: '请在远程端选择会话' } : {};
+    if (!task) return otherDevices.size ? { deviceIntent: '其他会话正在操作平板', deviceHint: '结束后恢复当前聊天收音' } : {};
     const ready = !!nativeInput();
     if (ready !== linked) {
       linked = ready;
@@ -282,22 +303,23 @@ function createDeviceVoice(ctx, { home, workspace, holdSpeech, diag }) {
       return { deviceIntent: task.title, deviceHint: '等待 DSH 本地语音插件' };
     }
     return { deviceIntent: task.title, deviceHint: speech ? '正在听你说' : task.hint, voiceTarget: task.key,
-      deviceRunning: tasks.has(task.sid) };
+      deviceRunning: task.running };
+  }
+  async function stop(task) {
+    if (!task.running) return false;
+    finish();
+    const release = holdSpeech(task.sid);
+    try {
+      const sc = ctx.get?.('sessionController') || ctx.sessionController;
+      if (!sc?.cancel) return false;
+      await sc.cancel({ sessionId: task.sid });
+      return true;
+    } catch { return false; } finally { release(); }
   }
   async function command(data) {
     const task = target();
     if (!task || task.key !== data?.target) return false;
-    if (data.action === 'stop') {
-      if (!task.sid || !tasks.has(task.sid)) return false;
-      finish();
-      const release = holdSpeech(task.sid);
-      try {
-        const sc = ctx.get?.('sessionController') || ctx.sessionController;
-        if (!sc?.cancel) return false;
-        await sc.cancel({ sessionId: task.sid });
-        return true;
-      } catch { return false; } finally { release(); }
-    }
+    if (data.action === 'stop') return stop(task);
     if (typeof data.id !== 'string' || !/^[a-zA-Z0-9-]{1,64}$/.test(data.id)) return false;
     if (data.action === 'begin') {
       if (speech) return false;
@@ -306,7 +328,7 @@ function createDeviceVoice(ctx, { home, workspace, holdSpeech, diag }) {
       const controller = new AbortController();
       const audio = source.spec.provider.openNativeInput();
       const ticket = { key: task.key, id: data.id, controller, audio,
-        release: task.sid ? holdSpeech(task.sid) : () => {} };
+        release: holdSpeech(task.sid) };
       speech = ticket;
       // 复用 DSH 的识别生命周期。插件卸载或取消后本句不可直接回退为原始文本。
       ticket.transcript = Promise.resolve().then(() => source.service.transcribe(
@@ -324,6 +346,7 @@ function createDeviceVoice(ctx, { home, workspace, holdSpeech, diag }) {
     if (data.action === 'quiet') { finish(ticket); return true; }
     if (data.action !== 'final') return false;
     ticket.submitting = true;
+    const requestId = 'ball-' + ticket.id;
     try {
       if (typeof data.text !== 'string' || !data.text.trim() || data.text.length > 500) return false;
       ticket.audio.finish(data.text);
@@ -332,50 +355,33 @@ function createDeviceVoice(ctx, { home, workspace, holdSpeech, diag }) {
       if (!text || text.length > 500 || speech !== ticket || target() !== task) return false;
       const sc = ctx.get?.('sessionController') || ctx.sessionController;
       if (!sc?.prompt) return false;
-      if (!task.sid) {
-        const created = await sc.create({ cwd: workspace || home });
-        if (speech !== ticket || target() !== task || typeof created?.sessionId !== 'string' || !created.sessionId) return false;
-        task.sid = created.sessionId;
-        task.fromVoice = true;
-      }
-      if (task.fromVoice && !scopes.has(task.sid)) {
-        const dispose = bindVoiceScope(ctx, task.sid, diag);
-        if (!dispose) {
-          task.title = '实时操控未接入';
-          task.hint = '请退出后重开实时操控';
-          diag?.('device-voice scope=missing');
-          return false;
-        }
-        scopes.set(task.sid, dispose);
-      }
-      const running = tasks.has(task.sid);
-      const mode = running && !/^(?:然后|接着|下一步|做完后|完成后|等你做完|排队)[，,、\s]*/.test(text) ? 'steer' : 'queue';
-      // 与远程插话共用 DSH 的收件箱。不能由客户端传 sessionId 或选取其他会话。
-      const reply = await sc.prompt({ sessionId: task.sid, requestId: 'ball-' + ticket.id,
+      const mode = task.running && !/^(?:然后|接着|下一步|做完后|完成后|等你做完|排队)[，,、\s]*/.test(text) ? 'steer' : 'queue';
+      // DSH 的 prompt 会按 ID 恢复历史聊天。语音回调不能改绑，也不回退到新建聊天。
+      task.pending.add(requestId);
+      const reply = await sc.prompt({ sessionId: task.sid, requestId,
         mode, content: [{ type: 'text', text }] }, ticket.controller.signal);
+      if (!reply?.accepted) task.pending.delete(requestId);
       diag?.('device-voice mode=' + mode + ' accepted=' + (reply?.accepted === true));
       return reply?.accepted === true;
     } catch {
+      task.pending.delete(requestId);
       diag?.('悬浮球：语音指令未能加入当前会话');
       return false;
     } finally { finish(ticket); }
   }
   function reset() {
-    // 只取消本次实时操控新建且仍在执行的会话，其他入口启动的任务继续由其发起人控制。
-    const active = target();
-    if (active?.fromVoice && tasks.has(active.sid)) {
-      void command({ action: 'stop', target: active.key }).then(ok => {
+    // 只停止本次语音发起的轮次，不能取消开启前就存在的任务或同一聊天的手输任务。
+    const active = bound;
+    if (active?.owned && active.running) {
+      void stop(active).then(ok => {
         if (!ok) diag?.('实时操控：退出时未能确认任务已停止');
       });
     }
     finish();
-    for (const dispose of scopes.values()) {
-      try { dispose(); } catch { diag?.('device-voice scope=already_disposed'); }
-    }
-    scopes.clear();
-    tasks.clear();
-    recent = idle();
+    if (active) releaseScope(active);
+    otherDevices.clear();
+    bound = undefined;
   }
-  return { event, authorized, status, command, reset };
+  return { bind, event, authorized, status, command, reset };
 }
 module.exports = { createDeviceVoice, bindVoiceScope };

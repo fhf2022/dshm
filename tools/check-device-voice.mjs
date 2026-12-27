@@ -76,7 +76,11 @@ const ctx = {
       routes.set(spec.path, spec.handler);
     },
   },
-  on(type, handler) { assert.equal(type, 'session/event'); listener = handler; },
+  on(type, handler) {
+    if (type === 'agent/inbox/claimed') return;
+    assert.equal(type, 'session/event');
+    listener = handler;
+  },
   get(name) {
     if (name === 'speechToText') return speechToText;
     if (name === 'sessionController') return {
@@ -129,7 +133,7 @@ async function checkFirstCommand() {
   const created = [], sent = [], cancelled = [];
   const denied = [], sections = [];
   const sid = randomUUID();
-  const agent = { ctx: {
+  const agent = { id: sid, ctx: {
     tools: {
       getAll(active) {
         assert.equal(active, agent);
@@ -139,27 +143,32 @@ async function checkFirstCommand() {
     },
     systemPrompt: { section(def) { sections.push(def); return () => sections.splice(sections.indexOf(def), 1); } },
   } };
+  let claim;
   const sc = {
-    async create(data) { created.push(data); return { sessionId: sid }; },
-    async prompt(data) {
-      assert.ok(denied.includes('ask_user_question') && denied.includes('browser_tree') && denied.includes('browser_navigate'));
-      assert.ok(!denied.includes('device_swipe'));
-      for (const tool of ['web_search', 'web_fetch']) {
-        assert.ok(denied.includes(tool));
-        assert.equal(sections.find(s => s.name === 'tool:' + tool).text(), '');
-      }
-      const visible = sections.map(s => s.text()).filter(Boolean);
-      assert.equal(visible.length, 1);
-      assert.match(visible[0], /com\.huawei\.hmos\.browser/);
-      sent.push(data);
-      return { accepted: true };
-    },
+    async create(data) { created.push(data); throw Error('禁止另建聊天'); },
+    async prompt(data) { sent.push(data); return { accepted: true }; },
     async cancel(data) { cancelled.push(data); },
   };
   const agents = { get: id => id === sid ? agent : undefined };
-  const gate = createDeviceVoice({ get: name => name === 'sessionController' ? sc : name === 'agents' ? agents : ctx.get(name) }, {
-    home, workspace: home, holdSpeech: () => () => {},
-  });
+  const gate = createDeviceVoice({
+    get: name => name === 'sessionController' ? sc : name === 'agents' ? agents : ctx.get(name),
+    on(type, fn) { assert.equal(type, 'agent/inbox/claimed'); claim = fn; },
+  }, { home, holdSpeech: () => () => {} });
+  function consume(turn) {
+    gate.event(sid, 'turn/start', { turn });
+    claim({ agent, turn, message: { source: { kind: 'user', rpcId: sent.at(-1).requestId } } });
+    assert.ok(denied.includes('ask_user_question') && denied.includes('browser_tree') && denied.includes('browser_navigate'));
+    assert.ok(!denied.includes('device_swipe'));
+    for (const tool of ['web_search', 'web_fetch']) {
+      assert.ok(denied.includes(tool));
+      assert.equal(sections.find(s => s.name === 'tool:' + tool).text(), '');
+    }
+    const visible = sections.map(s => s.text()).filter(Boolean);
+    assert.equal(visible.length, 1);
+    assert.match(visible[0], /com\.huawei\.hmos\.browser/);
+  }
+  assert.equal(gate.status().voiceTarget, undefined);
+  assert.ok(gate.bind(sid));
   const idle = gate.status().voiceTarget;
   assert.ok(idle && idle !== sid);
   const command = (action, id, text) => gate.command({ action, id, text, target: gate.status().voiceTarget });
@@ -171,12 +180,13 @@ async function checkFirstCommand() {
   assert.equal(created.length, 0, '等待语音、噪声和空转写均不创建会话');
   assert.equal(sent.length, 0);
   assert.ok(await command('final', 'first', '请打开设置'));
-  assert.deepEqual(created, [{ cwd: home }]);
+  assert.deepEqual(created, [], '第一句复用主聊天');
+  assert.equal(denied.length + sections.length, 0, '排队不会干扰当前工具');
   assert.equal(sent.length, 1);
   assert.equal(sent[0].sessionId, sid);
   assert.equal(sent[0].mode, 'queue');
   assert.deepEqual(sent[0].content, [{ type: 'text', text: '请打开设置' }]);
-  gate.event(sid, 'turn/start', { turn: 1 });
+  consume(1);
   assert.equal(gate.status().deviceRunning, true);
   assert.ok(gate.status().voiceTarget === idle);
   gate.event(sid, 'tool/call', { name: 'device_observe', callId: 'read' });
@@ -197,12 +207,12 @@ async function checkFirstCommand() {
     assert.ok(gate.status().voiceTarget === bound, '完成一天后仍可补充原会话');
     assert.ok(await command('begin', 'second'));
     assert.ok(await command('final', 'second', spoken));
-    assert.equal(created.length, 1);
+    assert.equal(created.length, 0);
     assert.equal(sent.length, 2);
     assert.equal(sent[1].sessionId, sid);
     assert.equal(sent[1].mode, 'queue');
     assert.deepEqual(sent[1].content, [{ type: 'text', text: spoken }]);
-    gate.event(sid, 'turn/start', { turn: 3 });
+    consume(3);
     assert.ok(await command('begin', 'third'));
     assert.ok(await command('final', 'third', '往下滑几下。'));
     assert.equal(sent.at(-1).mode, 'steer');
@@ -211,17 +221,28 @@ async function checkFirstCommand() {
     assert.equal(sent.at(-1).mode, 'queue');
     gate.reset();
     assert.equal(denied.length + sections.length, 0);
-    assert.deepEqual(cancelled, [{ sessionId: sid }], '退出时停止由实时语音新建的任务');
+    assert.deepEqual(cancelled, [{ sessionId: sid }], '退出时停止由本次语音发起的任务');
+    assert.ok(gate.bind(sid, true));
+    assert.ok(await command('begin', 'resume'));
+    assert.ok(await command('final', 'resume', '改一下'));
+    assert.equal(sent.at(-1).mode, 'steer');
+    assert.equal(sent.at(-1).sessionId, sid);
+    claim({ agent, turn: 4, message: { source: { kind: 'user', rpcId: sent.at(-1).requestId } } });
+    assert.ok(denied.length);
+    gate.reset();
+    assert.equal(cancelled.length, 1, '插话后退出不取消原本正在进行的普通任务');
+    assert.equal(denied.length + sections.length, 0);
+    assert.equal(created.length, 0);
   } finally {
     gate.reset();
     mock.timers.reset();
   }
-  console.log('OK  常听等待和噪声不建会话，首句定稿创建一次，结束一天后仍可在原会话补充指令');
+  console.log('OK  首句、追问和重开都复用当前聊天，退出仅停止本次语音发起的轮次');
 }
 
 try {
   const ball = registerFloatingBall(ctx, {
-    home, workspace: home, diag: line => logs.push(line),
+    home, diag: line => logs.push(line),
     holdSpeech(sid) { holds.push(sid); return () => releases.push(sid); },
   });
   assert.ok(ball);
@@ -230,8 +251,8 @@ try {
   const baseUrl = 'http://127.0.0.1:' + server.address().port;
   writeFileSync(join(home, 'host-ready.json'), JSON.stringify({ baseUrl, token }), { mode: 0o600 });
   const local = { ...auth, origin: baseUrl, 'sec-fetch-site': 'same-origin' };
-  const realtime = async enabled => {
-    const result = await api('realtime', { enabled }, 200, local);
+  const realtime = async (enabled, sessionId = session) => {
+    const result = await api('realtime', { enabled, sessionId: enabled ? sessionId : undefined }, 200, local);
     assert.deepEqual(result, { ok: true, available: true, enabled });
     assert.deepEqual(await api('realtime'), result);
     assert.equal((await status()).realtime, enabled);
@@ -255,15 +276,23 @@ try {
   }
   await api('realtime', { enabled: true }, 415, { ...local, 'content-type': 'text/plain' });
   await api('realtime', { enabled: 'true' }, 400, local);
+  for (const sessionId of [undefined, null, 42, '', '../other']) {
+    await api('realtime', { enabled: true, sessionId }, 400, local);
+  }
   assert.equal((await api('realtime')).enabled, false);
   assert.equal(transcriptions.length, 0);
   unload();
   await realtime(true);
+  await api('realtime', { enabled: true, sessionId: other }, 409, local);
   assert.equal((await status()).enabled, true);
   assert.equal((await status()).voiceTarget, undefined, '插件未载入时不开放语音入口');
   loadProvider();
   const idle = (await status()).voiceTarget;
   assert.ok(idle && idle !== session);
+  assert.equal((await status()).deviceRunning, true, '识别开启之前正在运行的轮次');
+  await realtime(true);
+  assert.equal((await status()).voiceTarget, idle, '同一聊天重复开启不会刷新绑定');
+  emit('turn/end', { reason: { kind: 'completed' } });
   unload();
   assert.equal((await status()).voiceTarget, undefined);
   await voice('begin', idle, 'missing', {}, 409);
@@ -376,19 +405,22 @@ try {
   await voice('final', target, 'overlap', { text: spoken }, 409);
   await api('voice', { action: 'stop', target }, 409);
   emit('turn/end');
+  assert.equal((await status()).voiceTarget, undefined, '其他聊天不能接走语音');
+  emit('turn/end', { reason: { kind: 'aborted' } }, other);
   const next = (await status()).voiceTarget;
-  assert.ok(next && next !== target && next !== other);
-  await voice('begin', target, 'stale', {}, 409);
+  assert.equal(next, target, '冲突解除后恢复开启时选中的会话');
+  await voice('begin', other, 'stale', {}, 409);
   await api('voice', { action: 'stop', target }, 409);
   assert.equal(cancels.length, 0);
+  emit('turn/start', { turn: 2 });
   await voice('begin', next, 'bound');
-  assert.equal(holds.at(-1), other);
-  await api('voice', { action: 'stop', target: next, sessionId: session });
+  assert.equal(holds.at(-1), session);
+  await api('voice', { action: 'stop', target: next, sessionId: other });
   assert.ok(transcriptions.at(-1).signal.aborted);
-  assert.deepEqual(cancels, [{ sessionId: other }]);
+  assert.deepEqual(cancels, [{ sessionId: session }]);
   assert.deepEqual(releases, holds);
   await voice('final', next, 'bound', { text: spoken }, 409);
-  emit('turn/end', { reason: { kind: 'aborted' } }, other);
+  emit('turn/end', { reason: { kind: 'aborted' } });
   assert.ok((await status()).voiceTarget === next);
   assert.equal((await status()).deviceRunning, false);
   await voice('begin', next, 'after-stop');
@@ -408,19 +440,20 @@ try {
   assert.equal((await status()).voiceTarget, current);
   assert.equal(JSON.parse(readFileSync(ball.settingsFile, 'utf8')).realtime, undefined, '实时操控不持久化');
   await realtime(false);
-  assert.deepEqual(cancels, [{ sessionId: other }], '退出不取消其他入口发起的任务');
+  assert.deepEqual(cancels, [{ sessionId: session }], '退出不取消其他入口发起的任务');
   assert.equal((await status()).enabled, true, '退出实时操控应保留普通悬浮球');
   assert.equal((await status()).voiceTarget, undefined);
   assert.ok(transcriptions.at(-1).signal.aborted);
   assert.deepEqual(releases, holds);
   await voice('final', current, 'close', { text: spoken }, 403);
   await enable(false);
-  await realtime(true);
+  await realtime(true, other);
   assert.equal((await status()).enabled, false, '开启实时操控不能打开普通悬浮球');
   const reopened = (await status()).voiceTarget;
   assert.ok(reopened && reopened !== current && reopened !== idle, '关闭重开必须更换常听绑定');
   await voice('begin', current, 'reuse', {}, 409);
   await voice('begin', reopened, 'exit');
+  assert.equal(holds.at(-1), other, '在另一个聊天重开才切换语音目标');
   await api('voice', { action: 'exit' }, 403, {});
   assert.equal(transcriptions.at(-1).signal.aborted, false);
   assert.deepEqual(await api('voice', { action: 'exit' }), { ok: true });
@@ -459,6 +492,7 @@ async function checkTimeout() {
   try {
     let released = 0;
     const gate = createDeviceVoice(ctx, { holdSpeech: () => () => { released++; } });
+    gate.bind(session);
     gate.event(session, 'tool/call', { name: 'device_observe', callId: 'read' });
     const target = gate.status().voiceTarget;
     assert.ok(await gate.command({ action: 'begin', target, id: 'lost' }));

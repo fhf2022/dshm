@@ -393,6 +393,19 @@ window.__ModuleLoader__.load({
 				catch { /* 旧壳层仍通过宿主状态关闭 */ }
 			}
 
+			// 与 DSH 的工作区快捷键读取同一个主会话。空白聊天也有 ID，不猜最近访问的会话。
+			function realtimeSessionId() {
+				// 远端工作区只转发 /api，实时操控接口仍在本机。
+				if (globalThis.__DSHM_HOST_TRANSPORT__?.activeHostId) throw new Error('请切回平板本机聊天开启实时操控');
+				const rows = Object.values(ctx.sessions.list.getSnapshot().byId)
+					.filter(row => row.retainedBy?.mainView > 0);
+				const current = rows.length === 1 && rows[0];
+				if (!current?.id || current.origin === 'side' || current.origin === 'subagent') {
+					throw new Error('请先选中一个聊天，再开启实时操控');
+				}
+				return current.id;
+			}
+
 			function RealtimeFooter({ wide }) {
 				const [enabled, setEnabled] = React.useState(null);
 				const [busy, setBusy] = React.useState(false);
@@ -413,7 +426,7 @@ window.__ModuleLoader__.load({
 						const response = await fetch('/dshm-floating/api/realtime', {
 							method: writing ? 'POST' : 'GET', cache: 'no-store', mode: 'same-origin',
 							headers: writing ? { 'Content-Type': 'application/json' } : undefined,
-							body: writing ? JSON.stringify({ enabled: next }) : undefined,
+							body: writing ? JSON.stringify({ enabled: next, sessionId: next ? realtimeSessionId() : undefined }) : undefined,
 							signal: controller.signal,
 						});
 						const result = response.status === 404 ? { available: false } : await response.json();
@@ -459,12 +472,12 @@ window.__ModuleLoader__.load({
 				if (enabled === null && !error) return null;
 				const action = enabled ? '退出实时操控' : '开启实时操控';
 				const label = error && !enabled ? '重试实时操控' : action;
-				const hint = enabled ? '退出实时操控并停止收音' : '开启实时操控，持续收音，每句话识别完成后自动发送';
+				const hint = enabled ? '退出实时操控并停止收音' : '在当前聊天开启实时操控，持续收音，每句话识别完成后自动发送';
 				return jsx('button', {
 					type: 'button', className: 'dshm-realtime', disabled: busy,
 					'data-rail': wide ? undefined : '', 'aria-pressed': enabled ?? undefined,
 					'aria-label': label, title: error || hint, 'aria-description': error || hint,
-					onClick: () => request(enabled ? false : error || enabled === null ? undefined : true),
+					onClick: () => request(enabled === null ? undefined : !enabled),
 				},
 					jsx('svg', { viewBox: '0 0 24 24', width: 18, height: 18, fill: 'none',
 						stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', 'aria-hidden': true },
@@ -2885,7 +2898,7 @@ window.__ModuleLoader__.load({
 			}, PKG + ': office pc');
 		}
 
-		const inject = ['slots', 'layout'];
+		const inject = ['slots', 'layout', 'sessions'];
 		exports.apply = apply;
 		exports.inject = inject;
 		return module.exports;

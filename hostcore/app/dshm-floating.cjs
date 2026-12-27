@@ -277,6 +277,12 @@ function registerFloatingBall(ctx, options) {
           try { data = JSON.parse(body); } catch { return sendJson(response, 400, { ok: false }); }
           if (typeof data?.enabled !== 'boolean') return sendJson(response, 400, { ok: false });
           if (data.enabled) {
+            if (typeof data.sessionId !== 'string' || !/^[\w-]{1,128}$/.test(data.sessionId)) {
+              return sendJson(response, 400, { ok: false, error: '请先选中一个聊天' });
+            }
+            if (!voice.bind(data.sessionId, state.running.has(data.sessionId))) {
+              return sendJson(response, 409, { ok: false, error: '请先退出其他聊天的实时操控' });
+            }
             realtime = true;
             refreshRealtime();
           }

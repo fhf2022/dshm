@@ -71,7 +71,10 @@ test('Observation pages can reach nodes after 100 and preserve type and label wi
 test('Panel close declares both the service and its client module dependency', () => {
   const pkg = JSON.parse(source('hostcore/plugins/dshm-remote-pc-entry/package.json'));
   assert.ok(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-layout'));
-  assert.match(source('hostcore/plugins/dshm-remote-pc-entry/lib/client.js'), /const inject = \['slots', 'layout'\]/);
+  let client;
+  const loader = { load(module) { client = module.factory(() => ({})); } };
+  runInNewContext(source('hostcore/plugins/dshm-remote-pc-entry/lib/client.js'), { window: { __ModuleLoader__: loader } });
+  assert.ok(client.inject.includes('slots') && client.inject.includes('layout'));
 });
 
 test('publish/remove/move resolve relative paths against the current working directory (like read/grep)', async () => {

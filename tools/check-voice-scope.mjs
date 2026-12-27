@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { bindVoiceScope } from '../hostcore/app/dshm-device-voice.cjs';
+import { bindVoiceScope, createDeviceVoice } from '../hostcore/app/dshm-device-voice.cjs';
 
 const work = fileURLToPath(new URL('../dist/core/work', import.meta.url));
 const stages = readdirSync(work).filter(name => name.startsWith('dsh-core-'));
@@ -188,6 +188,82 @@ try {
   assert.equal(changed.deriveMessages, next);
   assert.deepEqual(await inspect(voice.agent), before);
   console.log('OK  退出恢复自有方法描述符，冻结会话可退化，其他插件后续更改不被覆盖');
+
+  // 复用已有普通聊天。替换语音源与 prompt 的唤醒动作，消息入箱、认领及提示组装仍走 DSH。
+  const current = normal.agent;
+  const history = current.session.deriveMessages();
+  const oldDescriptor = descriptor(current.session);
+  const provider = {
+    openNativeInput() {
+      const { promise, resolve } = Promise.withResolvers();
+      return { promise, finish: text => resolve({ text }) };
+    },
+  };
+  ctx.provide('speechToText', {
+    resolve: () => ({ provider }),
+    transcribe: ({ audio }) => audio.promise,
+  });
+  const cancelled = [];
+  ctx.provide('sessionController', {
+    async cancel({ sessionId }) { cancelled.push(sessionId); },
+    async prompt({ sessionId, requestId, content, mode }) {
+      const message = createUserMessage({ source: { kind: 'user', rpcId: requestId }, content });
+      ctx.agents.get(sessionId).inbox.splice(mode === 'steer' ? 'next-step' : 'next-turn', Infinity, 0, [message]);
+      return { accepted: true };
+    },
+  });
+  const gate = createDeviceVoice(ctx, { holdSpeech: () => () => {} });
+  const speak = async (id, text) => {
+    const target = gate.status().voiceTarget;
+    assert.ok(target);
+    assert.ok(await gate.command({ action: 'begin', target, id }));
+    assert.ok(await gate.command({ action: 'final', target, id, text }));
+  };
+  gate.bind(current.id);
+  const followup = '继续看前面提到的产品';
+  await speak('resume-1', followup);
+  assert.equal(current.inbox.nextTurn.length, 1);
+  assert.equal(voice.agent.inbox.nextTurn.length, 0);
+  assert.deepEqual(await inspect(current), before, '仅排队时不能修改当前步骤已声明的工具');
+  assert.deepEqual(descriptor(current.session), oldDescriptor);
+  const unrelated = createUserMessage({ source: { kind: 'user', rpcId: 'ball-resume-1' },
+    content: [{ type: 'text', text: '另一个聊天' }] });
+  voice.agent.inbox.splice('next-turn', Infinity, 0, [unrelated]);
+  voice.agent.inbox.claim('next-turn', 2);
+  assert.deepEqual(await inspect(voice.agent), before, '其他会话的同名请求不能抢走当前聊天的绑定');
+  gate.event(current.id, 'turn/start', { turn: 2 });
+  const [claimed] = current.inbox.claim('next-turn', 2);
+  assert.equal(claimed.source.rpcId, 'ball-resume-1');
+  assert.deepEqual(await inspect(current), active, '认领语音的当步就需要切换到实时工具和提示');
+  current.session.append('user/message', claimed, { surfaceOp: 'append' });
+  assert.equal(utterances(current.session.deriveMessages()).at(-1), '【语音】' + followup);
+  assert.deepEqual(await inspect(voice.agent), before);
+  assert.deepEqual(voice.agent.session.deriveMessages(), saved, '其他会话的历史保持原样');
+  gate.event(current.id, 'turn/end', { turn: 2, reason: { kind: 'completed' } });
+  assert.deepEqual(await inspect(current), before, '实时开关仍开启时，语音回合结束也要归还普通工具和提示');
+  assert.deepEqual(descriptor(current.session), oldDescriptor);
+  assert.deepEqual(current.session.deriveMessages(), [...history, claimed], '不改写旧记录或定稿原文');
+
+  const typed = createUserMessage({ source: { kind: 'user', rpcId: 'manual' }, content: [{ type: 'text', text: '手动提问' }] });
+  current.inbox.splice('next-turn', Infinity, 0, [typed]);
+  gate.event(current.id, 'turn/start', { turn: 3 });
+  current.inbox.claim('next-turn', 3);
+  assert.deepEqual(await inspect(current), before, '同一聊天后续手输不继承实时限制');
+  await speak('resume-2', '改查平板上的价格');
+  assert.deepEqual(await inspect(current), before, '语音补充待认领时不干扰正在执行的普通步骤');
+  assert.equal(current.inbox.claim('next-step', 3)[0].source.rpcId, 'ball-resume-2');
+  assert.deepEqual(await inspect(current), active);
+  gate.reset();
+  assert.deepEqual(cancelled, [], '语音补充不能获得原有手输任务的所有权');
+  assert.deepEqual(await inspect(current), before);
+  gate.bind(current.id);
+  await speak('resume-3', '再看看');
+  gate.reset();
+  current.inbox.claim('next-turn', 4);
+  assert.deepEqual(await inspect(current), before, '退出后迟到的认领不能重新绑定实时工具');
+  assert.deepEqual(descriptor(current.session), oldDescriptor);
+  console.log('OK  复用已有聊天，消息认领才切换实时工具，回合结束恢复，手输和其他会话不受影响');
+
   await voice.dispose();
   await normal.dispose();
   console.log('OK  实时语音会话隐藏阻塞提问和内嵌浏览器，保留平板工具，普通会话隔离，退出后恢复工具和系统提示');
