@@ -137,15 +137,20 @@ async function checkFirstCommand() {
       },
       restrict({ deny }) { denied.push(...deny); return () => { denied.length = 0; }; },
     },
-    systemPrompt: { section(def) { sections.push(def); return () => { sections.length = 0; }; } },
+    systemPrompt: { section(def) { sections.push(def); return () => sections.splice(sections.indexOf(def), 1); } },
   } };
   const sc = {
     async create(data) { created.push(data); return { sessionId: sid }; },
     async prompt(data) {
       assert.ok(denied.includes('ask_user_question') && denied.includes('browser_tree') && denied.includes('browser_navigate'));
       assert.ok(!denied.includes('device_swipe'));
-      assert.equal(sections.length, 1);
-      assert.match(sections[0].text(), /com\.huawei\.hmos\.browser/);
+      for (const tool of ['web_search', 'web_fetch']) {
+        assert.ok(denied.includes(tool));
+        assert.equal(sections.find(s => s.name === 'tool:' + tool).text(), '');
+      }
+      const visible = sections.map(s => s.text()).filter(Boolean);
+      assert.equal(visible.length, 1);
+      assert.match(visible[0], /com\.huawei\.hmos\.browser/);
       sent.push(data);
       return { accepted: true };
     },

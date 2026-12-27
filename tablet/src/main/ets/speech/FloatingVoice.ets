@@ -1,6 +1,7 @@
 import { abilityAccessCtrl, common } from '@kit.AbilityKit';
 import type { PermissionRequestResult } from '@kit.AbilityKit';
 import { audio } from '@kit.AudioKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { HMS_CHUNK_BYTES } from 'appstate';
 import { HeadsetVoiceController, ReadAloud } from 'platform';
 import { isSystemSpeechBusy, SystemSpeechRecognizer } from './SystemSpeechRecognizer';
@@ -89,6 +90,8 @@ class VoiceRound implements SystemSpeechEvents {
 
 /** 悬浮球连续收音。关闭时作废所有在途授权、识别和重启回调。 */
 export class FloatingVoice {
+  // 子窗重建时新旧页面可能短暂共存。只串行化麦克风的创建、启动和释放，不等待整轮识别。
+  private static micWork: Promise<void> = Promise.resolve();
   private active: VoiceCallbacks | undefined = undefined;
   private round: VoiceRound | undefined = undefined;
   private capturer: audio.AudioCapturer | undefined = undefined;
@@ -112,29 +115,55 @@ export class FloatingVoice {
       if (!await this.arm(cb) || this.active !== cb) return false;
       ReadAloud.sharedInstance().stop();
       reason = '麦克风不可用';
-      const options: audio.AudioCapturerOptions = {
-        streamInfo: {
-          samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_16000,
-          channels: audio.AudioChannel.CHANNEL_1,
-          sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
-          encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW
-        },
-        capturerInfo: { source: audio.SourceType.SOURCE_TYPE_MIC, capturerFlags: 0 }
-      };
-      const cap: audio.AudioCapturer = await audio.createAudioCapturer(options);
-      if (this.active !== cb) {
-        await this.releaseMic(cap);
-        return false;
+      // 只在实时操控使用系统消回声。按音源查询能力，避免用通话或语音消息抢占媒体播放。
+      const live = audio.SourceType.SOURCE_TYPE_LIVE;
+      try {
+        if (audio.getAudioManager().getStreamManager().isAcousticEchoCancelerSupported(live)) {
+          return await this.startMic(cb, live);
+        }
+      } catch (_e) {
+        // 设备可能支持消回声，但当前音频路由或采样格式无法启动。释放后只回退一次。
+        if (this.active !== cb) return false;
+        await this.detachMic();
+        if (this.active !== cb) return false;
       }
-      this.capturer = cap;
-      cap.on('readData', (data: ArrayBuffer): void => {
-        if (this.active === cb) this.feed(cb, data);
-      });
-      await cap.start();
-      return this.active === cb;
+      return await this.startMic(cb, audio.SourceType.SOURCE_TYPE_MIC);
     } catch (_e) {
       return this.fail(cb, reason);
     }
+  }
+
+  private startMic(cb: VoiceCallbacks, source: audio.SourceType): Promise<boolean> {
+    const work = FloatingVoice.micWork.then((): Promise<boolean> => this.openMic(cb, source));
+    // 当前启动的错误交给 start 处理，不阻塞排队的释放和下一次启动。
+    FloatingVoice.micWork = work.then((): void => {}, (): void => {});
+    return work;
+  }
+
+  private async openMic(cb: VoiceCallbacks, source: audio.SourceType): Promise<boolean> {
+    if (this.active !== cb) return false;
+    const cap: audio.AudioCapturer = await audio.createAudioCapturer({
+      streamInfo: {
+        samplingRate: audio.AudioSamplingRate.SAMPLE_RATE_16000,
+        channels: audio.AudioChannel.CHANNEL_1,
+        sampleFormat: audio.AudioSampleFormat.SAMPLE_FORMAT_S16LE,
+        encodingType: audio.AudioEncodingType.ENCODING_TYPE_RAW
+      },
+      capturerInfo: { source: source, capturerFlags: 0 }
+    });
+    if (this.active !== cb) {
+      await this.releaseMic(cap, false);
+      return false;
+    }
+    this.capturer = cap;
+    cap.on('readData', (data: ArrayBuffer): void => {
+      if (this.active === cb && this.capturer === cap) this.feed(cb, data);
+    });
+    await cap.start();
+    if (this.active !== cb) return false;
+    hilog.info(0x0000, 'DSHM-Speech', 'floating input=%{public}s',
+      source === audio.SourceType.SOURCE_TYPE_LIVE ? 'live-aec' : 'mic');
+    return true;
   }
 
   private async arm(cb: VoiceCallbacks): Promise<boolean> {
@@ -238,18 +267,16 @@ export class FloatingVoice {
 
   private fail(cb: VoiceCallbacks, reason: string): boolean {
     if (this.active === cb) {
-      this.stop();
+      void this.stop();
       cb.error(reason);
     }
     return false;
   }
 
-  stop(): void {
+  stop(): Promise<void> {
     const cb: VoiceCallbacks | undefined = this.active;
     this.active = undefined;
-    const cap: audio.AudioCapturer | undefined = this.capturer;
-    this.capturer = undefined;
-    if (cap !== undefined) void this.releaseMic(cap);
+    const released = this.detachMic();
     this.pending = new Uint8Array(0);
     const round: VoiceRound | undefined = this.round;
     this.round = undefined;
@@ -259,11 +286,29 @@ export class FloatingVoice {
       if (round.ready) round.engine.cancel();
       if (round.notified) cb?.quiet();
     }
+    return released;
   }
 
-  private async releaseMic(cap: audio.AudioCapturer): Promise<void> {
-    try { cap.off('readData'); } catch (_e) { /* 尚未订阅 */ }
-    try { await cap.stop(); } catch (_e) { /* 尚未开始 */ }
-    try { await cap.release(); } catch (_e) { /* 已释放 */ }
+  private detachMic(): Promise<void> {
+    const cap = this.capturer;
+    this.capturer = undefined;
+    if (cap !== undefined) {
+      // 立即切断数据，尚在 start() 中的录音流等其返回后再 stop，避免先释放后启动。
+      try { cap.off('readData'); } catch (_e) { /* 回调另有实例校验 */ }
+      FloatingVoice.micWork = FloatingVoice.micWork.then((): Promise<void> => this.releaseMic(cap, true));
+    }
+    return FloatingVoice.micWork;
+  }
+
+  private async releaseMic(cap: audio.AudioCapturer, started: boolean): Promise<void> {
+    if (started) {
+      try { await cap.stop(); } catch (_e) { /* 启动失败也要释放 */ }
+    }
+    try {
+      await cap.release();
+      hilog.info(0x0000, 'DSHM-Speech', 'floating mic released');
+    } catch (_e) {
+      hilog.warn(0x0000, 'DSHM-Speech', 'floating mic release failed');
+    }
   }
 }

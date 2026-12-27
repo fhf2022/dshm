@@ -97,6 +97,10 @@ export default class FloatingBallAbility extends UIAbility {
       const y: number = this.yFor();
       await sub.resize(this.ballW, this.ballH);
       await sub.moveWindowTo(x, y);
+      if (!FloatingBallService.claimCustomBall()) {
+        await this.context.terminateSelf();
+        return;
+      }
       await sub.setUIContent('pages/FloatingBall');
       try {
         sub.setWindowBackgroundColor('#00000000');
@@ -119,7 +123,6 @@ export default class FloatingBallAbility extends UIAbility {
         this.place(this.side);
       });
       await sub.showWindow();
-      AppStorage.setOrCreate<boolean>('dshFloatingCustomAlive', true);
       this.stopGrip = watchGripHandedness((side): void => {
         if (side === 'left' || side === 'right') {
           this.side = side;

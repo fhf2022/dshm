@@ -44,8 +44,8 @@ function floating(row) {
     (row.pid === String(process.pid) || /^dshm(?:debug)?\d+$/i.test(row.name));
 }
 
-// 只有主应用窗口才可供模型定位。非焦点浮窗不进入图片，无法解释的高层窗口中止本次定位。
-function screenRegion(windows, bundlePid, header, visual) {
+// 窗口表只负责定位与裁剪。上层外部窗口只遮住相交的像素，不按窗口名称拒绝整帧。
+function screenRegion(windows, bundlePid, header) {
   const focus = [...windows.matchAll(/^Focus window:[ \t]*(\d+)[ \t]*\r?$/gm)];
   if (focus.length !== 1) return null;
   const id = focus[0][1];
@@ -53,20 +53,18 @@ function screenRegion(windows, bundlePid, header, visual) {
   const hits = rows.filter(r => r.id === id);
   if (hits.length !== 1) return null;
   const win = hits[0], rect = win.box;
-  if (win.transformed || win.z < 0 || (bundlePid !== undefined && win.pid !== bundlePid) ||
+  if (win.z < 0 || (bundlePid !== undefined && !bundlePid.split(/\s+/).includes(win.pid)) ||
       sensitive.test(win.name) || win.type === '2110' || floating(win)) return null;
-  if (visual && (win.type !== '1' || win.flag !== '0' || /dialog|popup/i.test(win.name))) return null;
   const same = rows.filter(r => r.display === win.display && r.z >= 0);
   const display = header && /^process: display (\d+), file type: jpeg, width: (\d+), height: (\d+)\s*$/m.exec(header);
   if (header !== undefined && (!display || display[1] !== win.display)) return null;
   const roots = same.filter(r => background.test(r.name) && !r.transformed && !r.box.left && !r.box.top);
   const w = display ? Number(display[2]) : roots[0]?.box.right;
   const h = display ? Number(display[3]) : roots[0]?.box.bottom;
-  if (!(w > 0 && h > 0 && w * h <= MAX_PIXELS) ||
-      roots.some(r => w !== r.box.right || h !== r.box.bottom)) return null;
+  if (!(w > 0 && h > 0 && w * h <= MAX_PIXELS)) return null;
   const bounds = clipped(rect, { left: 0, top: 0, right: w, bottom: h });
   if (!bounds) return null;
-  const balls = [];
+  const masks = [], balls = [];
   let keyboard = false;
   for (const r of same) {
     if (r === win || background.test(r.name) || transparent.test(r.name)) continue;
@@ -78,38 +76,31 @@ function screenRegion(windows, bundlePid, header, visual) {
     if ((r.type === '2105' && /^softKeyboard\d*$/.test(r.name)) ||
         (r.type === '2134' && r.name === 'SCBKeyboardPanel')) {
       keyboard = true;
-    } else if (ball || /^SCB(?:StatusBar|SmartDock)\d*$/.test(r.name)) {
-      balls.push(box);
-    } else if (visual) return null;
+    } else if (ball || r.pid !== win.pid || sensitive.test(r.name)) {
+      masks.push(box);
+      if (ball) balls.push(box);
+    }
   }
   const geometry = [win.display, w, h, rect.left, rect.top, rect.right, rect.bottom,
     win.pid, win.mode, win.orientation].join(',');
-  return { id, w, h, rect, bounds, balls, geometry, win, keyboard };
+  return { id, w, h, rect, bounds, masks, balls, geometry, win, keyboard };
 }
 
-// -w 只取窗口元数据，不读取控件或页面正文。隐私位不可读、窗口动画中、父子窗切换均不截图。
+// 只从目标窗口详情确认归属及系统隐私位，坐标一律用窗口表计算。
 function safeWindow(region, detail) {
   const fields = new Map();
   for (const line of detail.split('\n')) {
-    const pair = /^(\w+):\s*(.*)$/.exec(line.trim());
+    const pair = /^(WinId|Pid|isPrivacyMode):\s*(.*)$/.exec(line.trim());
     if (!pair) continue;
     if (fields.has(pair[1])) return false;
     fields.set(pair[1], pair[2]);
   }
-  const { win, rect } = region;
-  const required = { DisplayId: win.display, WinId: win.id, Pid: win.pid, Mode: win.mode,
-    Type: '1', Flag: '0', IsVisible: 'true', isRSVisible: 'true', isPrivacyMode: 'false',
-    ParentWindowId: '0', Focusable: 'true' };
-  if (Object.entries(required).some(([k, v]) => fields.get(k) !== v)) return false;
-  const expected = [rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top];
-  return fields.get('WindowRect')?.replace(/\s+/g, '') === '[' + expected.join(',') + ']' &&
-    fields.get('Offset')?.replace(/\s+/g, '') === '[0,0]' &&
-    Number(fields.get('scaleX')) === 1 && Number(fields.get('scaleY')) === 1 &&
-    !sensitive.test(fields.get('WindowName') || '');
+  return fields.get('WinId') === region.id && fields.get('Pid') === region.win.pid &&
+    fields.get('isPrivacyMode') === 'false';
 }
 
 function screenSamples(gray, region) {
-  const { id, w, h, rect, balls, geometry } = region;
+  const { id, w, h, rect, masks, geometry } = region;
   const sx = w / SAMPLE_WIDTH, sy = h / SAMPLE_HEIGHT;
   const samples = new Uint8Array(SAMPLE_WIDTH * SAMPLE_HEIGHT);
   const left = Math.max(3, Math.ceil(rect.left / sx) + 1);
@@ -125,11 +116,11 @@ function screenSamples(gray, region) {
       valid++;
     }
   }
-  for (const ball of balls) {
-    const x1 = Math.max(left, Math.floor(ball.left / sx) - 2);
-    const x2 = Math.min(right, Math.ceil(ball.right / sx) + 2);
-    const y1 = Math.max(top, Math.floor(ball.top / sy) - 2);
-    const y2 = Math.min(bottom, Math.ceil(ball.bottom / sy) + 2);
+  for (const mask of masks) {
+    const x1 = Math.max(left, Math.floor(mask.left / sx) - 2);
+    const x2 = Math.min(right, Math.ceil(mask.right / sx) + 2);
+    const y1 = Math.max(top, Math.floor(mask.top / sy) - 2);
+    const y2 = Math.min(bottom, Math.ceil(mask.bottom / sy) + 2);
     for (let y = y1; y < y2; y++) {
       const row = y * SAMPLE_WIDTH;
       for (let i = row + x1; i < row + x2; i++) {
@@ -183,7 +174,7 @@ function imageBuffer(encoded, limit) {
 }
 
 // 物理像素到缩图内向取整，严格裁到本窗口。遮罩向外多盖一圈，以免压缩边缘留下残影。
-async function focusedJpeg(sharp, source, frame, area, width, height, balls) {
+async function focusedJpeg(sharp, source, frame, area, width, height, masks) {
   const sx = width / frame.w, sy = height / frame.h;
   const left = Math.ceil(area.left * sx), top = Math.ceil(area.top * sy);
   const dx = Math.floor(area.right * sx) - left, dy = Math.floor(area.bottom * sy) - top;
@@ -191,12 +182,12 @@ async function focusedJpeg(sharp, source, frame, area, width, height, balls) {
   const { data, info } = await source.extract({ left, top, width: dx, height: dy })
     .removeAlpha().toColourspace('srgb').raw().toBuffer({ resolveWithObject: true });
   if (info.width !== dx || info.height !== dy || info.channels !== 3 || data.length !== dx * dy * 3) return null;
-  for (const ball of balls) {
-    const x1 = Math.max(0, Math.floor(ball.left * sx) - left - 3);
-    const x2 = Math.min(dx, Math.ceil(ball.right * sx) - left + 3);
+  for (const mask of masks) {
+    const x1 = Math.max(0, Math.floor(mask.left * sx) - left - 3);
+    const x2 = Math.min(dx, Math.ceil(mask.right * sx) - left + 3);
     if (x2 <= x1) continue;
-    const y1 = Math.max(0, Math.floor(ball.top * sy) - top - 3);
-    const y2 = Math.min(dy, Math.ceil(ball.bottom * sy) - top + 3);
+    const y1 = Math.max(0, Math.floor(mask.top * sy) - top - 3);
+    const y2 = Math.min(dy, Math.ceil(mask.bottom * sy) - top + 3);
     for (let y = y1; y < y2; y++) data.fill(0, 3 * (y * dx + x1), 3 * (y * dx + x2));
   }
   const result = await sharp(data, { raw: { width: dx, height: dy, channels: 3 } })
@@ -216,23 +207,24 @@ function createDeviceScreen({ runShell, loadSharp, observe }) {
     return reply.output;
   }
 
-  async function inspect(port, opts) {
+  async function inspect(port, opts, followFocus = false) {
     // 可选窗口提示仅用于合并两次只读请求，仍以 -a 中唯一焦点为准。
     const id = typeof opts.window === 'string' && /^\d{1,10}$/.test(opts.window) ? opts.window : null;
     const report = await shell(port, ALL_WINDOWS + (id ? ' && echo DSHM_DETAIL && ' + detailCommand(id) : '') +
       scopeCommand(opts.bundle), opts);
     const [body, pid] = report.split(/^DSHM_PID\r?$/m);
     const [table, attached] = body.split(/^DSHM_DETAIL\r?$/m);
-    const frame = screenRegion(table, opts.bundle ? pid?.trim() || '' : undefined, undefined, true);
-    if (!frame || (id && id !== frame.id)) return null;
-    const detail = id ? attached : await shell(port, detailCommand(frame.id), opts);
+    const frame = screenRegion(table, opts.bundle ? pid?.trim() || '' : undefined);
+    if (!frame || (id && id !== frame.id && !followFocus)) return null;
+    const detail = id === frame.id ? attached : await shell(port, detailCommand(frame.id), opts);
     return detail && safeWindow(frame, detail) ? frame : null;
   }
 
   async function read(port, opts, visual) {
     const sharp = loadSharp();
     if (typeof sharp !== 'function' || sharp.dshmSharpLoadError) return fail('screen_decoder');
-    const before = visual ? await inspect(port, opts) : null;
+    // 整窗回图可以跟随导航后的新焦点。局部放大不能把旧窗口的坐标套到新窗口。
+    const before = visual ? await inspect(port, opts, opts.region === undefined) : null;
     if (visual && !before) return fail('screen_window');
     // 系统键盘的 WMS 矩形可能占满整屏。仅在需要返回图片时定位可见应用区域，
     // 排除键盘、候选词和覆盖部分。连续按键只检查应用窗口，不反复读取布局。
@@ -258,7 +250,7 @@ function createDeviceScreen({ runShell, loadSharp, observe }) {
     const reply = await shell(port, cmd, opts);
     const parts = reply.split(/^DSHM_(?:SAMPLE|WINDOWS|DETAIL|PID)\r?$/m);
     if (parts.length !== 3 + Number(visual) + Number(!!opts.bundle)) return fail('screen_capture');
-    const frame = screenRegion(parts[2], opts.bundle ? parts.at(-1).trim() : undefined, parts[0], visual);
+    const frame = screenRegion(parts[2], opts.bundle ? parts.at(-1).trim() : undefined, parts[0]);
     if (!frame || (visual && (frame.id !== before.id || frame.geometry !== before.geometry || frame.keyboard !== before.keyboard ||
         !safeWindow(frame, parts[3])))) return fail('screen_window');
     const image = imageBuffer(parts[1], limit);
@@ -274,14 +266,15 @@ function createDeviceScreen({ runShell, loadSharp, observe }) {
     opts.signal?.throwIfAborted();
     if (info.width !== SAMPLE_WIDTH || info.height !== SAMPLE_HEIGHT || info.channels !== 1 ||
         data.length !== SAMPLE_WIDTH * SAMPLE_HEIGHT) return fail('screen_size');
-    if (visual) frame.balls.push(...before.balls.filter(b => !frame.balls.some(r =>
+    if (visual) frame.masks.push(...before.masks.filter(b => !frame.masks.some(r =>
       r.left === b.left && r.top === b.top && r.right === b.right && r.bottom === b.bottom)));
     const sample = screenSamples(data, frame);
-    if (!visual || !sample.ok) return sample;
-    const crop = await focusedJpeg(sharp, source, frame, area, width, height, frame.balls);
+    if (!visual) return sample;
+    const crop = await focusedJpeg(sharp, source, frame, area, width, height, frame.masks);
     opts.signal?.throwIfAborted();
     if (!crop) return fail('screen_region');
-    return { ...metadata(frame, opts.bundle), ...sample, ...crop };
+    // 小窗口可能不够提取变化摘要，仍可正常查看 JPEG。
+    return { ...metadata(frame, opts.bundle), ...(sample.ok ? sample : {}), ...crop };
   }
 
   function protect(operation) {
@@ -305,4 +298,12 @@ function createDeviceScreen({ runShell, loadSharp, observe }) {
   };
 }
 
-module.exports = { createDeviceScreen, validBundleFilter };
+// 方向滑动复用窗口表，不需要截屏。无焦点的桌面没有应用窗口，取唯一的桌面尺寸。
+function swipeBounds(table) {
+  if (/^Focus window:[ \t]*\d+/m.test(table)) return screenRegion(table)?.bounds;
+  const desktops = table.split('\n').map(windowRow).filter(r => r && /^SCBDesktop\d*$/.test(r.name) &&
+    !r.transformed && r.z >= 0 && !r.box.left && !r.box.top);
+  return desktops.length === 1 ? desktops[0].box : undefined;
+}
+
+module.exports = { createDeviceScreen, validBundleFilter, swipeBounds, ALL_WINDOWS };

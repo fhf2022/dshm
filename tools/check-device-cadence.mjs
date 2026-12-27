@@ -18,6 +18,10 @@ async function scenario(exercise, ball = false, screen = false) {
     on(type, callback) { assert.equal(type, 'session/event'); listener = callback; },
   }, {
     createHdcSession: () => ({ close() {} }),
+    async captureScreen() {
+      return { ...picture(writes.length + 1), image: Buffer.from('mock'), width: 300, height: 200 };
+    },
+    async focusScreen() { return { ok: true, window: '5', geometry: 'a' }; },
     ...(screen ? {
       async sampleScreen(port, opts) {
         const n = pictures.push({ port, signal: opts.signal, writes: writes.length });
@@ -44,7 +48,12 @@ async function scenario(exercise, ball = false, screen = false) {
         ],
       };
     },
-    async runShell(_port, cmd) {
+    async runShell(_port, cmd, opts) {
+      if (cmd === 'uitest uiInput keyEvent 2054') {
+        opts.onDispatch();
+        writes.push('Enter');
+        return { ok: true, output: 'No Error\n' };
+      }
       assert.match(cmd, /^hidumper /);
       return { ok: true, output: 'Focus window: 5' };
     },
@@ -55,11 +64,10 @@ async function scenario(exercise, ball = false, screen = false) {
     source: { kind: 'user', ...(ball ? { rpcId: 'ball-test' } : {}) },
     content: [{ type: 'text', text }],
   });
-  function run(action, args) {
+  function run(action, args, ordinary = () => assert.fail('快照校验不可回退到普通写入')) {
     const callId = 'call-' + ++seq;
     emit('tool/call', { name: 'device_' + action, callId });
-    return fast.run(5010, { action, ...args, origin: { sessionId: sid, callId } }, {}, http,
-      () => assert.fail('快照校验不可回退到普通写入'));
+    return fast.run(5010, { action, ...args, origin: { sessionId: sid, callId } }, {}, http, ordinary);
   }
   const observe = args => run('observe', { bundle, ...args });
   const tap = snapshotId => run('tap', { snapshotId, x: 60, y: 40 });
@@ -73,13 +81,30 @@ async function scenario(exercise, ball = false, screen = false) {
   }
   try {
     user('打开演示页');
-    await exercise({ begin, observe, tap, scene, reads, writes, pictures, user, stop: () => fast.stop(sid) });
+    await exercise({ begin, observe, tap, run, scene, reads, writes, pictures, user, stop: () => fast.stop(sid) });
     assert.equal(fast.busy, false);
     assert.equal(http.listenerCount('close'), 0);
   } finally {
     fast.close();
   }
 }
+
+await scenario(async ({ run, reads, pictures }) => {
+  const calls = [];
+  for (const [action, args] of [['launch', { bundle: '绘图' }], ['key', { name: 'Back' }],
+    ['tap', { x: 100, y: 120 }], ['swipe', { direction: 'up' }]]) {
+    await run(action, args, opts => {
+      calls.push(action);
+      opts.onDispatch();
+      return { ok: true, bundle: 'test.drawing' };
+    });
+    await wait(115);
+  }
+  assert.deepEqual(calls, ['launch', 'key', 'tap', 'swipe']);
+  assert.equal(reads.length, 0);
+  assert.equal(pictures.length, 0, '直达动作不应触发后台采样');
+}, true, true);
+console.log('OK  实时语音直达动作不附带预读图或控件树');
 
 await scenario(async ({ observe, reads, writes }) => {
   const frame = await observe();
@@ -208,6 +233,71 @@ await withScreen(async ({ scene, observe, reads }) => {
 });
 console.log('OK  无基线时按小图判断稳定和变化，窗口切换终止验证，不返回控件快照');
 
+await withScreen(async s => {
+  let level = 1;
+  s.scene.onPicture = () => picture(level);
+  const verify = async () => screenReceipt(await s.observe({ bundle: undefined, verify_change: true }));
+  assert.equal((await verify()).pictures, 2);
+  for (let i = 0; i < 3; i++) {
+    const again = await verify();
+    assert.equal(again.pictures, 1, '无写入时将上次结尾和本次实拍相比较');
+    assert.equal(again.reason, 'stable');
+    assert.equal(again.changed, false);
+  }
+  level++;
+  const updated = await verify();
+  assert.equal(updated.reason, 'changed_and_stable');
+  assert.equal(updated.pictures, 2, '异步加载后仍能发现新画面并核验稳定性');
+  assert.equal(s.reads.length, 0);
+});
+await withScreen(async s => {
+  s.scene.onPicture = n => picture(1 + n % 2);
+  const result = screenReceipt(await s.observe({ verify_change: true }));
+  assert.ok(result.pictures <= 3, '持续变化时不反复读取六张图');
+  assert.equal(result.stable, false);
+});
+await scenario(async s => {
+  await s.observe({ verify_change: true });
+  const repeat = await s.observe({ verify_change: true });
+  assert.equal(repeat.verification.trees, 1);
+  assert.equal(repeat.verification.reason, 'stable');
+  assert.equal(repeat.snapshotId, 's3');
+});
+console.log('OK  连续核验只补一帧，异步变化仍可识别，动画和控件树回退限制读取次数');
+
+await withScreen(async s => {
+  s.scene.onPicture = () => picture(s.writes.length + 1);
+  const image = await s.run('screen', {});
+  assert.ok(image.frameId);
+  const reply = await s.run('actions', { frameId: image.frameId, actions: [{ action: 'key', key: 'ENTER' }] });
+  assert.ok(reply.frameId);
+  assert.deepEqual(s.writes, ['Enter']);
+  const receipt = screenReceipt(await s.observe({ verify_change: true }));
+  assert.equal(receipt.baseline, true, '沿用已返回模型的动作后缩图，不额外采集基线');
+  assert.equal(receipt.changed, false);
+  assert.equal(receipt.pictures, 1);
+  assert.equal(s.pictures.length, 1);
+  assert.equal(s.reads.length, 0);
+});
+await scenario(async s => {
+  assert.ok((await s.run('screen', {})).frameId, '视觉截图不依赖独立的小图接口');
+});
+console.log('OK  视觉截图可作为核验基线，不要求另有独立采样接口');
+
+await withScreen(async s => {
+  await s.observe({ verify_change: true });
+  await s.run('tap', { x: 60, y: 40 }, opts => {
+    opts.onDispatch();
+    return { ok: true };
+  });
+  let count = 0;
+  s.scene.onPicture = () => picture(++count === 1 ? 1 : 2);
+  const result = screenReceipt(await s.observe({ verify_change: true }));
+  assert.equal(result.reason, 'changed_and_stable');
+  assert.equal(result.pictures, 3, '写入后不把尚未变化的首帧误判成已稳定');
+});
+console.log('OK  写入后重新等待变化，不复用动作前的稳定结论');
+
 await withScreen(async ({ scene, observe, pictures, reads }) => {
   scene.onPicture = () => ({ ok: false, code: 'screen_unavailable' });
   const result = await observe({ verify_change: true });
@@ -268,6 +358,24 @@ await withScreen(async s => {
   assert.equal(s.reads.length, 2);
 }, true);
 console.log('OK  语音观察保留画面基线，动作后预读一张小图，不额外读取控件树');
+
+await withScreen(async s => {
+  s.scene.onPicture = () => picture(s.writes.length + 1);
+  await s.observe();
+  await untilSample(() => s.pictures.length > 0);
+  await s.run('tap', { x: 60, y: 40 }, opts => {
+    opts.onDispatch();
+    s.writes.push('tap');
+    return { ok: true };
+  });
+  s.scene.text = '已完成';
+  const result = await s.observe({ until_text: '已完成' });
+  assert.equal(result.verification.reason, 'target_seen');
+  assert.equal(result.verification.pictures, 1);
+  assert.equal(result.verification.trees, 1);
+  assert.equal(result.snapshotId, 's2');
+}, true);
+console.log('OK  直接点击不丢动作前基线，显式等文字时仍先用小图判断变化');
 
 await withScreen(async s => {
   s.scene.onPicture = () => picture(s.writes.length + 1);

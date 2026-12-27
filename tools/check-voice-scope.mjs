@@ -38,6 +38,11 @@ const image = { type: 'image', attachment: {
   attachmentId: 'a'.repeat(64), name: 'screen.jpg', width: 640, height: 360, bytes: 2500, mediaType: 'image/jpeg',
 } };
 function addHistory(session) {
+  for (const [rpcId, text] of [['ball-1', '打开浏览器查询新模型'], ['ball-2', '谷歌那个'],
+    ['remote-1', '只看官网'], ['ball-3', '继续查它的价格']]) {
+    const source = { kind: 'user', rpcId };
+    session.append('user/message', createUserMessage({ source, content: [{ type: 'text', text }] }), { surfaceOp: 'append' });
+  }
   session.append('user/message', createUserMessage({ source: { kind: 'user' }, content: [image] }), { surfaceOp: 'append' });
   const tools = ['device_screen', 'read_image', 'device_actions', 'device_screen', 'device_actions'];
   for (const [index, name] of tools.entries()) {
@@ -48,7 +53,7 @@ function addHistory(session) {
     const { seq } = session.append('tool/call', { ...position, callId, name, arguments: '{}' });
     const receipt = { ok: true, frameId: 'frame-' + step, width: 640, height: 360, coordinates: 'pixels',
       ...(step === 3 ? { executed: 1, total: 2, action_sent: true, reason: 'window_changed', wait_ms: 450 } : {}) };
-    const content = step === 5 ? [{ type: 'text', text: '未派发，窗口已变化' }] : [
+    const content = step === 5 ? [{ type: 'text', text: JSON.stringify({ ok: false, reason: 'invalid_plan' }) }] : [
       { type: 'text', text: JSON.stringify(receipt) }, { type: 'text', text: '列表第 2 页' }, image,
     ];
     session.append('tool/result', { ...position, message: createToolResultMessage({ callId, content, isError: false }) },
@@ -74,6 +79,10 @@ try {
     const plugin = await load(name);
     await ctx.plugin(plugin.default ?? plugin).await();
   }
+  // 实际联网工具有自己的系统提示。只模拟服务已就绪，不调用模型或访问网络。
+  ctx.provide('web', { async searchReady() { return true; }, async fetchReady() { return true; } });
+  const web = await load('dsh-tool-web');
+  await ctx.plugin(web.default ?? web).await();
   // 此版 DSH 只注册 ask_user_question，用同一工具的别名覆盖兼容名称。
   const ask = ctx.tools.get('ask_user_question');
   assert.ok(ask);
@@ -83,12 +92,13 @@ try {
   const normal = await createAgent('normal');
   const before = await inspect(voice.agent);
   assert.deepEqual(await inspect(normal.agent), before);
-  for (const name of ['browser_click', 'browser_navigate', 'request_user_input', 'device_observe',
+  const webNames = ['web_search', 'web_fetch'];
+  for (const name of [...webNames, 'browser_click', 'browser_navigate', 'request_user_input', 'device_observe',
     'device_tap', 'device_swipe', 'device_key', 'device_input', 'device_launch']) {
     assert.ok(before.tools.includes(name), name);
   }
   assert.equal(bindVoiceScope(ctx, 'missing'), null);
-  const hidden = before.tools.filter(name => name.startsWith('browser_') ||
+  const hidden = before.tools.filter(name => name.startsWith('browser_') || webNames.includes(name) ||
     name === 'ask_user_question' || name === 'request_user_input');
   const session = voice.agent.session;
   addHistory(session);
@@ -101,17 +111,28 @@ try {
   assert.equal(typeof release, 'function');
   const active = await inspect(voice.agent);
   assert.deepEqual(active.tools, before.tools.filter(name => !hidden.includes(name)));
+  for (const tool of webNames) {
+    assert.ok(before.sections.some(s => s.name === 'tool:' + tool && s.text.includes(tool)));
+    assert.ok(!active.sections.some(s => s.text.includes(tool)), '隐藏工具时同时移除其提示');
+  }
   for (const name of hidden) {
     assert.equal(ctx.tools.get(name, voice.agent), undefined);
     assert.equal(ctx.tools.get(name, normal.agent), ctx.tools.get(name));
   }
   const section = active.sections.find(s => s.name === 'dshm:tablet-realtime');
   assert.match(section.text, /device_observe/);
-  assert.match(section.text, /语音/);
+  assert.match(section.text, /【语音】.*前文.*纠正/);
+  assert.doesNotMatch(section.text, /以最新语音为准/);
+  assert.ok(section.text.length <= 250, '实时操控提示保持简短');
   assert.deepEqual(await inspect(normal.agent), before);
 
   const messages = requestMessages(voice.agent);
   assert.ok(Object.isFrozen(messages));
+  const utterances = ms => ms.filter(m => m.role === 'user' && m.source?.rpcId).map(m => m.content[0].text);
+  assert.deepEqual(utterances(messages), ['【语音】打开浏览器查询新模型', '【语音】谷歌那个', '只看官网', '【语音】继续查它的价格']);
+  assert.deepEqual(utterances(requestMessages(normal.agent)), ['打开浏览器查询新模型', '谷歌那个', '只看官网', '继续查它的价格']);
+  assert.deepEqual(utterances(requestMessages(voice.agent)), utterances(messages), '语音标识不重复，手输原话不改变');
+  console.log('OK  语音转写只在请求中标注，保留连续纠正和远程补充，网页工具及其提示同步退出');
   assert.deepEqual(imageOwners(messages), ['user', 'call-2', 'call-4']);
   assert.deepEqual(imageOwners(requestMessages(normal.agent)), ['user', 'call-1', 'call-2', 'call-3', 'call-4']);
   assert.deepEqual(messages.map(m => m.id), saved.map(m => m.id));
@@ -119,7 +140,7 @@ try {
   assert.deepEqual(JSON.parse(prior.content[0].text), { ok: true, executed: 1, total: 2,
     action_sent: true, reason: 'window_changed', wait_ms: 450 });
   assert.equal(prior.content[1].text, '列表第 2 页');
-  assert.equal(messages.at(-1).content[0].text, '未派发，窗口已变化');
+  assert.equal(JSON.parse(messages.at(-1).content[0].text).reason, 'invalid_plan');
   assert.equal(JSON.parse(messages.find(m => m.toolCallId === 'call-4').content[0].text).frameId, 'frame-4');
   assert.deepEqual(original.call(session), saved);
   const again = session.deriveMessages();
@@ -133,6 +154,20 @@ try {
   assert.deepEqual(await inspect(normal.agent), before);
 
   const bind = session => bindVoiceScope({ agents: new Map([['test', { ctx: voice.agent.ctx, session }]]) }, 'test');
+  for (const name of ['device_observe', 'device_launch', 'device_key', 'device_tap', 'device_screen', 'device_actions', 'user']) {
+    const extra = name === 'user' ? [{ role: 'user', source: { kind: 'user' }, content: [] }] : [
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'new', name }] },
+      { role: 'tool', toolCallId: 'new', content: [{ type: 'text', text: '{"ok":false,"reason":"window_changed"}' }] },
+    ];
+    const session = { deriveMessages: () => [...originalMessages, ...extra] };
+    const restore = bind(session);
+    const projected = session.deriveMessages();
+    assert.deepEqual(imageOwners(projected), ['user', 'call-2'], name);
+    assert.equal(JSON.parse(projected.find(m => m.toolCallId === 'call-4').content[0].text).frameId, undefined);
+    assert.deepEqual(originalMessages, saved);
+    restore();
+  }
+  console.log('OK  直接操作、控件观察、视觉失效或用户纠偏后，不再携带旧图和无效 frameId');
   const custom = Object.defineProperty({}, 'deriveMessages', {
     value: () => originalMessages, writable: false, configurable: true, enumerable: true,
   });

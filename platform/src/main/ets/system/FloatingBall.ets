@@ -103,6 +103,39 @@ export class FloatingBallService {
   private static customLaunchAt: number = 0;
   private static customTried: boolean = false;
   private static trackedWindow: window.Window | undefined = undefined;
+  // 全屏平板由主界面接入语音，主界面前台显示卡片，后台由系统闪控球承接。
+  private static inlineRefresh: ((status: FloatingStatus | null) => string) | undefined = undefined;
+  private static inlineExit: (() => void) | undefined = undefined;
+  private static inline: boolean = false;
+
+  static setInlineHandler(refresh?: (status: FloatingStatus | null) => string, exit?: () => void): void {
+    FloatingBallService.inlineRefresh = refresh;
+    FloatingBallService.inlineExit = exit;
+  }
+
+  private static setInline(enabled: boolean, visible: boolean = false): void {
+    // 切后台只隐藏卡片，保留同一组件的收音和心跳。
+    if (AppStorage.get<boolean>('dshRealtimeCardVisible') !== visible) {
+      AppStorage.setOrCreate<boolean>('dshRealtimeCardVisible', visible);
+    }
+    if (FloatingBallService.inline === enabled) return;
+    FloatingBallService.inline = enabled;
+    if (!enabled) {
+      FloatingBallService.inlineRefresh?.(null);
+      FloatingBallService.setInlineHandler();
+    }
+    AppStorage.setOrCreate<boolean>('dshRealtimeInline', enabled);
+  }
+
+  private static freeWindowMode(): boolean {
+    // 最大化、最小化和切后台会改变窗口状态，不能据此把电脑模式切回平板模式。
+    try {
+      const win = FloatingBallService.trackedWindow;
+      if (win !== undefined && typeof win.isInFreeWindowMode === 'function') return win.isInFreeWindowMode();
+    } catch (_e) { /* 窗口重建中，沿用已有模式 */ }
+    if (FloatingBallService.inline) return false;
+    return FloatingBallService.customTried || AppStorage.get<boolean>('dshPcMode') === true;
+  }
   // 换边回调属于同进程的 Ability，不能交给 ArkUI 的响应式存储代理。
   private static moveBall: (() => void) | undefined = undefined;
 
@@ -112,6 +145,14 @@ export class FloatingBallService {
 
   static moveAside(): void {
     FloatingBallService.moveBall?.();
+  }
+
+  // Ability 异步创建。等子窗准备好时，用户可能已切回全屏或退出实时操控。
+  static claimCustomBall(): boolean {
+    if (!FloatingBallService.customTried || FloatingBallService.inline || FloatingBallService.started ||
+      FloatingBallService.timer < 0) return false;
+    AppStorage.setOrCreate<boolean>('dshFloatingCustomAlive', true);
+    return true;
   }
 
   // PC 模式切换应用时前一个窗口仍可处于前台。只在主窗有焦点时首次拉起子窗。
@@ -141,6 +182,7 @@ export class FloatingBallService {
     if (context === undefined || launchUrl.length === 0) return;
     const match: RegExpMatchArray | null = launchUrl.match(/^https?:\/\/[^/]+/);
     if (match === null) return;
+    if (FloatingBallService.origin !== match[0] || !customAbilityName) FloatingBallService.setInline(false);
     FloatingBallService.ctx = context;
     FloatingBallService.origin = match[0];
     FloatingBallService.bundleName = context.abilityInfo.bundleName;
@@ -162,6 +204,7 @@ export class FloatingBallService {
   }
 
   static stopPolling(): void {
+    FloatingBallService.setInline(false);
     FloatingBallService.watchFocus();
     if (FloatingBallService.timer >= 0) {
       clearInterval(FloatingBallService.timer);
@@ -172,11 +215,13 @@ export class FloatingBallService {
   /** 主应用回前台。 */
   static noteMainForeground(): void {
     AppStorage.setOrCreate<boolean>(FLOATING_MAIN_FOREGROUND_KEY, true);
+    if (FloatingBallService.inline) void FloatingBallService.tick();
   }
 
   /** 主应用切后台。后台不能再启动独立 Ability，自绘窗必须预先创建。 */
   static noteMainBackground(): void {
     AppStorage.setOrCreate<boolean>(FLOATING_MAIN_FOREGROUND_KEY, false);
+    if (FloatingBallService.inline) FloatingBallService.setInline(true, false);
     if (FloatingBallService.timer >= 0) {
       void FloatingBallService.tick(true);
     }
@@ -194,18 +239,47 @@ export class FloatingBallService {
     if (FloatingBallService.ticking) return;
     FloatingBallService.ticking = true;
     try {
-      const status: FloatingStatus | null = await FloatingBallService.fetchStatus();
-      if (status === null) return;
+      const origin = FloatingBallService.origin;
+      const inline = FloatingBallService.inlineRefresh;
+      const status: FloatingStatus | null = await fetchFloatingStatus(origin, inline !== undefined);
+      if (FloatingBallService.timer < 0 || origin !== FloatingBallService.origin) return;
+      if (status === null) {
+        inline?.(null);
+        return;
+      }
       /*
        * 2026-12-07 修复：防截屏与闪控球能力**解耦**。此前先判 supported()（PC/旧系统
        * 不支持闪控球时直接 return），导致面板开启防截屏后永不生效。现在先应用隐私模式，
        * 再决定是否启停闪控球。
        */
       if (typeof status.privacy === 'boolean') await FloatingBallService.applyPrivacy(status.privacy);
-      if (FloatingBallService.customAbilityName.length > 0 && status.realtime === true) {
+      const realtime = FloatingBallService.customAbilityName.length > 0 && status.realtime === true;
+      const alive = AppStorage.get<boolean>('dshFloatingCustomAlive') === true;
+      if (realtime && !FloatingBallService.freeWindowMode()) {
+        FloatingBallService.customTried = false;
+        FloatingBallService.customLaunchAt = 0;
+        // 先收起系统球再显示卡片。旧电脑子窗收到 inline 后自行退出，销毁前不展示第二个球。
+        if (!FloatingBallService.inline || alive || AppStorage.get<boolean>(FLOATING_MAIN_FOREGROUND_KEY)) {
+          await FloatingBallService.syncOff();
+        }
+        const foreground = AppStorage.get<boolean>(FLOATING_MAIN_FOREGROUND_KEY) === true;
+        FloatingBallService.setInline(true, foreground && !alive && !FloatingBallService.started);
+        // 首次挂载后再带令牌取状态。只有已挂载的语音界面才能续期、接收目标。
+        if (!inline || inline !== FloatingBallService.inlineRefresh) return;
+        status.title = status.deviceIntent || '实时操控';
+        status.content = inline(status);
+        if (foreground || alive) return;
+        if (FloatingBallService.supported()) await FloatingBallService.syncOn(status);
+        if (!FloatingBallService.started && !AppStorage.get<boolean>(FLOATING_MAIN_FOREGROUND_KEY)) {
+          FloatingBallService.inlineExit?.();
+        }
+        return;
+      }
+      FloatingBallService.setInline(false);
+      if (realtime) {
         await FloatingBallService.syncOff();
-        const alive: boolean = AppStorage.get<boolean>('dshFloatingCustomAlive') === true;
-        if (!alive && !FloatingBallService.customTried && AppStorage.get<boolean>(FLOATING_MAIN_FOREGROUND_KEY)) {
+        if (!alive && !FloatingBallService.started && !FloatingBallService.customTried &&
+          AppStorage.get<boolean>(FLOATING_MAIN_FOREGROUND_KEY)) {
           FloatingBallService.customTried = true;
           FloatingBallService.ensureCustomBall(force);
         }
@@ -213,7 +287,7 @@ export class FloatingBallService {
       }
       FloatingBallService.customTried = false;
       FloatingBallService.customLaunchAt = 0;
-      if (!FloatingBallService.supported()) {
+      if (alive || !FloatingBallService.supported()) {
         await FloatingBallService.syncOff();
         return;
       }
@@ -244,10 +318,6 @@ export class FloatingBallService {
     } catch (e) {
       hilog.warn(DOMAIN, TAG, '设置防截屏失败：%{public}s', (e as BusinessError).message ?? String(e));
     }
-  }
-
-  private static async fetchStatus(): Promise<FloatingStatus | null> {
-    return fetchFloatingStatus(FloatingBallService.origin);
   }
 
   /** 拉起应用自绘悬浮球 Ability（节流；force 用于切后台立即拉起）。 */
@@ -376,7 +446,8 @@ export class FloatingBallService {
     try {
       await FloatingBallService.controller.stopFloatingBall();
     } catch (e) {
-      /* 已停止/窗口异常：忽略 */
+      // 停止未确认时不创建第二个球，下一轮继续同步。
+      return;
     }
     FloatingBallService.started = false;
     FloatingBallService.lastTitle = '';
@@ -398,7 +469,14 @@ export class FloatingBallService {
         FloatingBallService.lastTitle = '';
         FloatingBallService.lastContent = '';
         /* 主动停止（开关关闭）不当作“用户删除”；其余 STOPPED 视为用户删除/挤占，回写开关。 */
-        if (Date.now() - FloatingBallService.lastSelfStopAt < 2000) return;
+        if (Date.now() - FloatingBallService.lastSelfStopAt < 2000) {
+          FloatingBallService.lastSelfStopAt = 0;
+          return;
+        }
+        if (FloatingBallService.inline) {
+          FloatingBallService.inlineExit?.();
+          return;
+        }
         void FloatingBallService.disableFromShell();
       });
     } catch (e) { /* ignore */ }

@@ -136,7 +136,7 @@ assert.doesNotMatch(first, /核验（/);
 const beforeInvalid = requests.length;
 for (const args of [
   { verify_change: 'true' }, { until_text: 42 }, { until_text: '' },
-  { until_text: '  ' }, { until_text: '字'.repeat(65) },
+  { until_text: '  ' },
 ]) {
   assert.equal((await observe.execute(args)).ok, false);
 }
@@ -148,8 +148,9 @@ for (const wait of [{ verify_change: true }, { until_text: '秒表' }]) {
   }
 }
 assert.equal(requests.length, beforeInvalid);
-await read({ until_text: '字'.repeat(64) });
-assert.equal(requests.at(-1).until_text.length, 64);
+const longTarget = '重要状态'.repeat(32) + '已完成';
+await read({ until_text: '  ' + longTarget + '  ' });
+assert.equal(requests.at(-1).until_text, longTarget, '长目标文字去掉两端空格后完整传给宿主');
 await read({ verify_change: false });
 assert.equal(requests.at(-1).verify_change, false);
 console.log('OK  等待核验拒绝旧快照、分页和非法参数，校验失败不会请求宿主');

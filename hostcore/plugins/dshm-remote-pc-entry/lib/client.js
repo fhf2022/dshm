@@ -387,6 +387,12 @@ window.__ModuleLoader__.load({
 			};
 
 			// 实时操控只由用户显式启停，不读写普通悬浮球偏好。
+			function blockRealtimeMic(blocked) {
+				// 退出先切断本机收音，不能等 HTTP 或悬浮球轮询。只有用户重新开启成功才解除。
+				try { globalThis.__DSHM_BRIDGES__?.blockRealtimeMic?.(blocked ? '1' : '0'); }
+				catch { /* 旧壳层仍通过宿主状态关闭 */ }
+			}
+
 			function RealtimeFooter({ wide }) {
 				const [enabled, setEnabled] = React.useState(null);
 				const [busy, setBusy] = React.useState(false);
@@ -401,6 +407,7 @@ window.__ModuleLoader__.load({
 					const controller = new AbortController();
 					pending.current = { writing, controller };
 					if (writing) setBusy(true);
+					if (next === false) blockRealtimeMic(true);
 					const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 					try {
 						const response = await fetch('/dshm-floating/api/realtime', {
@@ -415,6 +422,7 @@ window.__ModuleLoader__.load({
 						if (!response.ok || !result.ok || result.available !== true || typeof result.enabled !== 'boolean') {
 							throw new Error(result.error || result.message || '无法确认实时操控状态，请重试');
 						}
+						if (next === true && result.enabled) blockRealtimeMic(false);
 						setEnabled(result.enabled);
 						setError('');
 					} catch (err) {

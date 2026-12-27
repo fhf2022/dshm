@@ -427,6 +427,35 @@ const steer = (s, inserted, extra = {}) => s.emit('agent/inbox/spliced', { targe
 const observe = { action: 'observe' };
 const tap = { action: 'tap', text: '标记 0', snapshotId: 's1', doubleClick: false };
 {
+  const correction = message('direct', '先返回，然后点开应用');
+  let writes = 0, reads = 0;
+  await scenario({
+    noObserve: true,
+    change(f) { reads++; f.window = null; f.bundle = 'com.ohos.sceneboard'; },
+    ordinary: async opts => { writes++; opts.onDispatch(); return { ok: true }; },
+  }, async s => {
+    const back = { action: 'key', name: 'Back' };
+    s.emit('tool/call', { name: 'device_key', callId: 'old' });
+    steer(s, [correction]);
+    assert.equal((await s.run(back)).code, 'instruction_pending');
+    s.emit('user/message', correction);
+    assert.equal((await s.invoke(back, 'old')).code, 'stale_call');
+    for (const op of [back, { action: 'key', name: 'Home' }, { action: 'swipe', direction: 'up' },
+      { action: 'tap', x: 50, y: 100 }, { action: 'tap', text: '应用' }]) {
+      assert.ok((await s.run(op)).ok);
+    }
+    assert.equal(reads, 0, '普通动作不强制预读窗口');
+    const frame = await s.run(observe);
+    assert.equal(frame.window, null);
+    assert.equal((await s.run({ ...tap, snapshotId: 'old' })).code, 'stale_frame');
+    assert.ok((await s.run({ ...tap, snapshotId: frame.snapshotId })).ok);
+    assert.equal((await s.run({ ...tap, snapshotId: frame.snapshotId })).code, 'stale_frame');
+    assert.equal(reads, 1);
+    assert.equal(writes, 6);
+  });
+  console.log('OK  纠偏后直发导航、滑动和普通点击，桌面无独立窗口也能操作，旧调用和已消费快照仍失效');
+}
+{
   const correction = message('m1', '改成点击标记');
   const { result, actions, logs } = await scenario({
     hold: true,

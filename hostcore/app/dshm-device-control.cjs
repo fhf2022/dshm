@@ -17,7 +17,7 @@ const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
-const { createDeviceScreen, validBundleFilter } = require('./dshm-device-screen.cjs');
+const { createDeviceScreen, validBundleFilter, swipeBounds, ALL_WINDOWS } = require('./dshm-device-screen.cjs');
 
 const HANDSHAKE_CMD = 1;
 const AUTH_NONE = 0;
@@ -28,6 +28,7 @@ const AUTH_FAIL = 5;
 const FRAME_HEADER_SIZE = 11;
 const VERSION = 'Ver: 3.0.0b';
 const DEFAULT_TIMEOUT_MS = 60000;
+const MAX_TOOL_BODY_BYTES = 1024 * 1024;
 
 function varint(value) {
   const out = [];
@@ -616,15 +617,15 @@ async function tap(port, target, options) {
   if (Number.isInteger(target.x) && Number.isInteger(target.y)) {
     x = target.x;
     y = target.y;
-    /* 自动模式（未显式指定 doubleClick）需要读当前界面判断是否处于双击激活模式。 */
-    if (explicitDouble === undefined) {
+    // 直接 HDC 坐标点击沿用最近一次观察的无障碍标志，不为单击再取一遍整树。
+    if (explicitDouble === undefined && opts.accessibilityDoubleTap === undefined) {
       const snap = await observe(port, opts);
       if (snap.ok) observation = snap;
     }
   } else {
     const wanted = typeof target.text === 'string' ? target.text.trim() : '';
     if (wanted.length === 0) return { ok: false, error: '缺少 text 或坐标' };
-    observation = await observe(port, opts);
+    observation = await observe(port, { ...opts, includeWindow: true, transient: true, onDispatch: undefined });
     if (!observation.ok) return observation;
     /* 布局树里文字可能落在 text，也可能只在 label/accessibilityText（弹窗按钮很常见）。
        旧实现只匹配 node.text，导致 observe 能看到的「知道了」按钮 tap 却报未找到文本。 */
@@ -635,21 +636,24 @@ async function tap(port, target, options) {
       const haystack = [normalized(node.text), normalized(node.label), normalized(node.id)].join('\n');
       return haystack.includes(wanted) || haystack.toLowerCase().includes(wantedLower);
     };
-    const matches = observation.nodes.filter(matchNode);
-    const hit = matches.find((node) => node.clickable)
-      || matches.find((node) => normalized(node.text) === wantedText || normalized(node.label) === wantedText)
+    const matches = observation.nodes.filter(node => {
+      if (String(node.visible) === 'false' || String(node.enabled) === 'false' || !matchNode(node)) return false;
+      const box = parseBounds(node.bounds);
+      return box && box.x1 < box.x2 && box.y1 < box.y2;
+    });
+    const exact = matches.filter(node => normalized(node.text) === wantedText || normalized(node.label) === wantedText);
+    const hit = exact.find(node => node.clickable) || exact[0] || matches.find((node) => node.clickable)
       || matches[0];
     if (!hit) return { ok: false, error: `未找到文本：${wanted}（当前界面 ${observation.nodes.length} 个节点）` };
     const bounds = parseBounds(hit.bounds);
-    if (bounds === null) return { ok: false, error: '目标节点没有坐标' };
     x = bounds.cx;
     y = bounds.cy;
     hitText = hit.text;
   }
   const obstacle = opts.blocked?.(x, y);
   if (obstacle) return obstacle;
-  const useDouble = explicitDouble === true
-    || (explicitDouble === undefined && observation !== null && observation.accessibilityDoubleTap === true);
+  const accessibilityDoubleTap = (observation?.accessibilityDoubleTap ?? opts.accessibilityDoubleTap) === true;
+  const useDouble = explicitDouble ?? accessibilityDoubleTap;
   const verb = useDouble ? 'doubleClick' : 'click';
   const result = opts.fastInput && !useDouble
     ? await quickTouch(port, `uinput -T -c ${x} ${y} 55`, `click coordinate: (${x}, ${y})`, opts)
@@ -660,29 +664,35 @@ async function tap(port, target, options) {
     x,
     y,
     doubleClick: useDouble,
-    accessibilityDoubleTap: observation !== null && observation.accessibilityDoubleTap === true,
+    accessibilityDoubleTap,
   };
 }
 
 /** 滑动：方向式（up/down/left/right）或显式起止坐标。 */
 async function swipe(port, params, options) {
   const opts = options || {};
-  const screenWidth = 1280;
-  const screenHeight = 2832;
   let x1, y1, x2, y2;
   if ([params.x1, params.y1, params.x2, params.y2].every((v) => Number.isInteger(v))) {
     ({ x1, y1, x2, y2 } = params);
   } else {
-    const cx = Math.floor(screenWidth / 2);
-    const cy = Math.floor(screenHeight / 2);
-    const dx = Math.floor(screenWidth / 4);
-    const dy = Math.floor(screenHeight / 5);
     const direction = String(params.direction || '').toLowerCase();
+    if (!['up', 'down', 'left', 'right'].includes(direction)) return { ok: false, error: 'direction 必须是 up/down/left/right' };
+    let table = opts.windowTable;
+    if (table === undefined) {
+      const current = await runShell(port, ALL_WINDOWS, { ...opts, onDispatch: undefined });
+      if (!current.ok) return current;
+      table = current.output;
+    }
+    const box = swipeBounds(table);
+    if (!box) return { ok: false, error: '未确定滑动区域，请给出起止物理坐标。' };
+    const cx = Math.floor((box.left + box.right) / 2);
+    const cy = Math.floor((box.top + box.bottom) / 2);
+    const dx = Math.floor((box.right - box.left) / 4);
+    const dy = Math.floor((box.bottom - box.top) / 5);
     if (direction === 'up') { x1 = cx; y1 = cy + dy; x2 = cx; y2 = cy - dy; }
     else if (direction === 'down') { x1 = cx; y1 = cy - dy; x2 = cx; y2 = cy + dy; }
     else if (direction === 'left') { x1 = cx + dx; y1 = cy; x2 = cx - dx; y2 = cy; }
-    else if (direction === 'right') { x1 = cx - dx; y1 = cy; x2 = cx + dx; y2 = cy; }
-    else return { ok: false, error: 'direction 必须是 up/down/left/right' };
+    else { x1 = cx - dx; y1 = cy; x2 = cx + dx; y2 = cy; }
   }
   const obstacle = opts.blocked?.(x1, y1) || opts.blocked?.(x2, y2);
   if (obstacle) return obstacle;
@@ -703,12 +713,11 @@ async function key(port, name, options) {
   return runShell(port, `uitest uiInput keyEvent ${name}`, options || {});
 }
 
-/** 向当前焦点输入文本（禁止引号/组合符，避免命令注入）。 */
+/** 与视觉输入共用单参数编码，允许输入带引号或 & 的普通文本和链接。 */
 async function inputText(port, text, options) {
-  const value = String(text || '');
-  if (value.length === 0) return { ok: false, error: '文本为空' };
-  if (/['"`;&|$<>]/.test(value)) return { ok: false, error: '文本含不支持的字符' };
-  return runShell(port, `uitest uiInput text '${value}'`, options || {});
+  const arg = require('./dshm-device-input.cjs').textArgument(text);
+  if (arg === null) return { ok: false, error: '请输入单行非空文本，编码后不超过 64 KiB' };
+  return runShell(port, 'uitest uiInput text ' + arg, options || {});
 }
 
 // bm 可能把主入口写成包名限定的名称，而 aa 需要 abilityInfos 中的实际名称。
@@ -730,33 +739,70 @@ function declaredLauncher(output, bundleName, systemOnly = false) {
   return matches.length === 1 ? matches[0].name : null;
 }
 
+// 应用名在设备本地解析，只把唯一匹配的包名交给启动命令。模型不接收应用清单。
+async function resolveApp(port, label, opts) {
+  const result = await runShell(port, 'bm dump -a -l', { ...opts, onDispatch: undefined });
+  if (!result.ok) return { ok: false, error: '读取应用名称失败，请检查无线调试连接' };
+  let apps;
+  try { apps = JSON.parse(result.output.replace(/\0+$/, '').trim()); } catch {}
+  if (!Array.isArray(apps)) return { ok: false, error: '设备不支持按名称查询，请改用桌面或已知包名' };
+  const exact = value => value.normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+  const wanted = exact(label);
+  const matches = new Set(), vendor = new Set();
+  for (const app of apps) {
+    if (typeof app?.label !== 'string' || typeof app.bundleName !== 'string' ||
+        !/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$/.test(app.bundleName)) continue;
+    const name = exact(app.label);
+    if (name === wanted) matches.add(app.bundleName);
+    else if (name && app.bundleName.startsWith('com.huawei.') && ('华为' + name === wanted || 'huawei' + name === wanted)) {
+      vendor.add(app.bundleName);
+    }
+  }
+  if (!matches.size) for (const bundle of vendor) matches.add(bundle);
+  if (matches.size !== 1) return { ok: false, error: matches.size ?
+    '多个应用同名，未启动，请先问用户要打开哪一个。' : '未找到同名应用，请核对桌面名称，不要猜测包名。' };
+  return { ok: true, bundle: [...matches][0] };
+}
+
 /** 拉起应用。 */
 async function launch(port, bundleName, abilityName, options) {
-  if (!/^[A-Za-z][A-Za-z0-9_.]*$/.test(String(bundleName || ''))) return { ok: false, error: 'bundleName 非法' };
+  const opts = options || {};
+  if (typeof bundleName !== 'string' || !bundleName.trim() || bundleName.length > 128) {
+    return { ok: false, error: '请提供应用名称或包名' };
+  }
+  bundleName = bundleName.trim();
   if (abilityName !== undefined && !/^[A-Za-z][A-Za-z0-9_.]*$/.test(String(abilityName))) {
     return { ok: false, error: 'abilityName 非法' };
   }
-  const opts = options || {};
+  if (!/^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+$/.test(bundleName)) {
+    const match = await resolveApp(port, bundleName, opts);
+    if (!match.ok) return match;
+    bundleName = match.bundle;
+  }
+  const queryOpts = { ...opts, onDispatch: undefined };
   const run = async (ability) => {
     if (opts.signal?.aborted) return { ok: false, error: '启动已取消' };
     const result = await runShell(port, `aa start -b ${bundleName}${ability ? ` -a ${ability}` : ''}`, opts);
     if (result.ok && /Failed to start ability|Failed to find a matching application|error code:|^error:/im.test(result.output)) {
       return { ok: false, error: String(result.output).trim() };
     }
-    return result;
+    return { ...result, bundle: bundleName };
   };
   if (abilityName) return run(abilityName);
-  const metadata = await runShell(port, `bm dump -n ${bundleName}`, opts);
+  const metadata = await runShell(port, `bm dump -n ${bundleName}`, queryOpts);
   const declared = metadata.ok && declaredLauncher(metadata.output, bundleName);
   if (declared) return run(declared);
   // 模型偶尔使用其他系统的包名。只提示已核实的预装系统应用，不擅自改换目标。
   const alias = /^com\.(?:ohos|huawei|android)\.([a-z][a-z0-9_]*)$/.exec(bundleName);
   if (alias && metadata.ok && /failed to get information/i.test(metadata.output) && !opts.signal?.aborted) {
     const candidate = 'com.huawei.hmos.' + alias[1];
-    const check = await runShell(port, `bm dump -n ${candidate}`, opts);
+    const check = await runShell(port, `bm dump -n ${candidate}`, queryOpts);
     if (check.ok && declaredLauncher(check.output, candidate, true)) {
       return { ok: false, error: `未查到 ${bundleName}，尚未启动。已安装的同名系统应用候选为 ${candidate}，请根据用户要求核对目标和重试限制。` };
     }
+  }
+  if (metadata.ok && /failed to get information/i.test(metadata.output)) {
+    return { ok: false, error: '包名不存在，未启动。请直接用设备上的应用名称调用 device_launch。' };
   }
   // 仅在系统明确表示没有匹配入口时回退。断连、超时或权限失败都不重放启动。
   const noMatch = (r) => !r.ok && /10103101|Failed to find a matching application|ability (?:does not exist|not found)/i.test(r.error);
@@ -1348,13 +1394,21 @@ function registerDeviceControl(ctx, options) {
             sendJson(response, 415, { ok: false, error: 'content-type' });
             return;
           }
-          let body = '';
+          // 一次工具调用可包含完整长轨迹。按字节限制总大小，收齐再解码，避免分块截断多字节文字。
+          const chunks = [];
+          let bytes = 0;
           for await (const chunk of request) {
-            body += chunk.toString('utf8');
-            if (Buffer.byteLength(body) > 16384) { sendJson(response, 413, { ok: false, error: 'body too large' }); return; }
+            const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            bytes += part.length;
+            if (bytes > MAX_TOOL_BODY_BYTES) {
+              sendJson(response, 413, { ok: false, code: 'request_too_large', action_sent: false, error: '设备操作请求超过 1 MiB' });
+              return;
+            }
+            chunks.push(part);
           }
           let parsed;
-          try { parsed = JSON.parse(body || '{}'); } catch (e) { sendJson(response, 400, { ok: false, error: 'bad json' }); return; }
+          try { parsed = JSON.parse(Buffer.concat(chunks, bytes).toString('utf8') || '{}'); }
+          catch (e) { sendJson(response, 400, { ok: false, error: 'bad json' }); return; }
           const port = authenticatedPort > 0 ? authenticatedPort : savedPort();
           if (port === 0) { sendJson(response, 400, { ok: false, error: '请先在“操控设备”完成端口确认或授权连接' }); return; }
           const options = { keyDir, timeoutMs: DEFAULT_TIMEOUT_MS, commandTimeoutMs: 30000 };

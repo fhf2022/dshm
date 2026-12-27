@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { Readable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
+import { createDeviceFast } from '../hostcore/app/dshm-device-fast.cjs';
 
 const source = readFileSync(new URL('../hostcore/app/dshm-device-control.cjs', import.meta.url), 'utf8');
 const require = createRequire(new URL('../hostcore/app/dshm-device-control.cjs', import.meta.url));
@@ -21,6 +23,53 @@ const sandbox = {
 const wire = runInNewContext(source + '\n;({ makeFrame, decodeProtect, encodeHandshake, tlv, createDeviceScreen })', sandbox);
 const hdc = sandbox.module.exports;
 const commands = [];
+{
+  // 只替换已保存的本地配置和设备执行端，覆盖真实 HTTP 入口的认证与请求体解析。
+  const calls = [], handlers = new Map();
+  const local = { ...sandbox, module: { exports: {} }, require(name) {
+    if (name === 'node:fs') return {
+      readFileSync: file => file.endsWith('host-ready.json') ? '{"token":"mock-local"}' : '5010',
+    };
+    if (name === './dshm-device-fast.cjs') return { createDeviceFast: () => ({
+      async run(port, body) { calls.push({ port, body }); return { ok: true }; },
+    }) };
+    return sandbox.require(name);
+  } };
+  runInNewContext(source, local);
+  local.module.exports.registerDeviceControl({
+    webServer: { register(route) { handlers.set(route.path, route.handler); } },
+  }, { home: 'mock' });
+  async function post(parts, token = 'mock-local') {
+    const req = Object.assign(Readable.from(parts), {
+      method: 'POST', socket: { remoteAddress: '127.0.0.1' },
+      headers: { host: '127.0.0.1:3100', 'content-type': 'application/json', 'x-dshm-token': token },
+    });
+    const reply = {};
+    await handlers.get('/dshm-device-control/tool')(req, {
+      writeHead(code) { reply.status = code; }, end(text) { reply.body = JSON.parse(text); },
+    });
+    return reply;
+  }
+  const points = Array.from({ length: 3200 }, (_, i) => [i % 800, i % 600]);
+  const plan = { action: 'actions', frameId: 'frame', origin: { sessionId: 'test', callId: '1' },
+    actions: [{ action: 'stroke', points }, { action: 'type', text: '样本🙂' }] };
+  const bytes = Buffer.from(JSON.stringify(plan));
+  assert.ok(bytes.length > 16384);
+  const split = bytes.indexOf('样') + 1;
+  const parts = [bytes.subarray(0, split), bytes.subarray(split)];
+  assert.equal((await post(parts, 'wrong')).status, 401);
+  assert.equal((await post(parts)).status, 200);
+  assert.equal(calls[0].port, 5010);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].body)), plan);
+  const padding = Buffer.alloc(1024 * 1024 - bytes.length, 32);
+  assert.equal((await post([...parts, padding])).status, 200);
+  const over = await post([...parts, padding, Buffer.from(' ')]);
+  assert.equal(over.status, 413);
+  assert.equal(over.body.code, 'request_too_large');
+  assert.equal(over.body.action_sent, false);
+  assert.equal(calls.length, 2, '认证失败或超限不派发');
+  console.log('OK  工具入口完整接收长轨迹与跨块中文，超过 1 MiB 不派发');
+}
 {
   const raw = Buffer.alloc(60000, 56);
   const sharp = () => ({
@@ -48,7 +97,9 @@ const commands = [];
   assert.equal(result.samples[300 * 45 + 48], 56);
   assert.equal(result.samples[300 * 125 + 165], 0);
   assert.equal(result.samples[300 * 10 + 80], 0);
-  for (pid of ['112', '315 112', '']) assert.equal((await sample('demo.ui')).ok, false);
+  for (pid of ['112', '112 314', '']) assert.equal((await sample('demo.ui')).ok, false);
+  pid = '112 315';
+  assert.equal((await sample('demo.ui')).window, '21', '多进程应用的焦点 PID 在列表中即可');
 }
 let opens = 0, closes = 0, acks = 0;
 let layout, failure;
@@ -156,6 +207,26 @@ assert.equal(opens, 1);
 const tap = () => hdc.tap(port, { x: 5, y: 10, doubleClick: false }, opts);
 assert.ok((await tap()).ok);
 assert.equal(commands.at(-1), 'uitest uiInput click 5 10');
+for (const doubleClick of [false, true]) {
+  const before = commands.length;
+  assert.ok((await hdc.tap(port, { x: 5, y: 10 }, { ...opts, accessibilityDoubleTap: doubleClick })).ok);
+  assert.deepEqual(commands.slice(before), ['uitest uiInput ' + (doubleClick ? 'doubleClick' : 'click') + ' 5 10']);
+}
+{
+  const button = (bounds, extra) => ({ attributes: { text: '打开', clickable: true, bounds, ...extra } });
+  layout = { children: [
+    { attributes: { type: 'root' }, children: [button('[0,0][50,50]')] },
+    { ...active, children: [button('[10,100][60,130]', { text: '重新打开' }),
+      button('[40,100][60,130]', { visible: 'false' }), button('[50,100][60,130]', { enabled: false }),
+      button('[0,0][0,0]'), button('[80,200][120,240]')] },
+  ] };
+  const before = commands.length;
+  assert.ok((await hdc.tap(port, { text: '打开' }, opts)).ok);
+  assert.equal(commands.length - before, 2, '文字点击只读一次树');
+  assert.match(commands[before], /^uitest dumpLayout/);
+  assert.equal(commands.at(-1), 'uitest uiInput click 100 220');
+  layout = active;
+}
 const hot = { ...opts, fastInput: true };
 const click = () => hdc.tap(port, { x: 5, y: 10, doubleClick: false }, hot);
 assert.ok((await click()).ok);
@@ -205,6 +276,87 @@ const launchWith = async (data, ability, result, expected) => {
   return reply;
 };
 const success = { ok: true, output: 'start ability successfully.' };
+// 走会话事件、调度器、真实命令编码。只替换最后的 HDC 传输，统计完整调用链的读写。
+{
+  const commands = [], sid = 'voice-test';
+  const windows = "hidumper -s WindowManagerService -a '-a'";
+  const desktop = 'SCBDesktop 0 1 2 1 1 0 2 0 [ 0 0 3000 2000 ] [ 0 0 ] [ 1 1 0.5 0.5 ]';
+  let table = [desktop, 'demo0 0 315 21 1 102 0 120 0 [ 300 300 2000 1400 ] [ 0 0 ] [ 1 1 0.5 0.5 ]',
+    'Focus window: 21'].join('\n');
+  const session = { close() {}, async exec(_, command, opts) {
+    commands.push(command);
+    opts.onDispatch?.();
+    if (command === windows) return { ok: true, output: table };
+    if (command === 'bm dump -a -l') return { ok: true, output: JSON.stringify([{ label: '绘图', bundleName: bundle }]) };
+    if (command === query) return { ok: true, output: metadata(bundle, main, [visible(main)]) };
+    return success;
+  } };
+  let emit, seq = 0;
+  const fast = createDeviceFast({ on(_, fn) { emit = (type, data) => fn({ id: sid }, { type, data }); } },
+    { createHdcSession: () => session, runShell: hdc.runShell });
+  const user = { id: 'latest', source: { kind: 'user', rpcId: 'ball-1' }, content: [] };
+  emit('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [user] });
+  emit('user/message', user);
+  async function check(action, args, expected) {
+    const callId = String(++seq);
+    emit('tool/call', { name: 'device_' + action, callId });
+    const result = await fast.run(port, { action, ...args, origin: { sessionId: sid, callId } }, {}, null,
+      opts => action === 'launch' ? hdc.launch(port, args.bundle, undefined, opts) :
+        hdc[action](port, action === 'key' ? args.name : args, opts));
+    assert.equal(result.ok, true, action);
+    assert.deepEqual(commands.splice(0), expected);
+  }
+  await check('launch', { bundle: '绘图' }, ['bm dump -a -l', query, start + ' -a ' + main]);
+  for (const name of ['Back', 'Home']) await check('key', { name }, ['uitest uiInput keyEvent ' + name]);
+  await check('tap', { x: 90, y: 160 }, ['uitest uiInput click 90 160']);
+  await check('swipe', { x1: 20, y1: 50, x2: 80, y2: 50 }, ['uitest uiInput swipe 20 50 80 50']);
+  await check('swipe', { direction: 'up' }, [windows, 'uitest uiInput swipe 1300 1280 1300 720']);
+  fast.takeBallMove();
+  await check('swipe', { direction: 'up' }, [windows, 'uitest uiInput swipe 1300 1280 1300 720']);
+  table = desktop;
+  await check('swipe', { direction: 'left' }, [windows, 'uitest uiInput swipe 2250 1000 750 1000']);
+  fast.close();
+  console.log('OK  改口后按名启动 2 读 1 写，返回/桌面/坐标手势直接派发，横屏和分窗方向滑动仅查询一次窗口');
+}
+// 显示名来自用户，包名来自设备。只允许把已核实的包名传给 shell。
+for (const [label, apps, expected] of [
+  ['示例 应用', [{ label: '示例应用', bundleName: bundle }], true],
+  ['APP', [{ label: 'App', bundleName: bundle }, { label: 'Other App', bundleName: 'demo.other' }], true],
+  ['华为浏览器', [{ label: '浏览器', bundleName: 'com.other.browser' }], false],
+  ['华为浏览器', [{ label: '浏览器', bundleName: 'com.huawei.hmos.browser' },
+    { label: '华为浏览器', bundleName: bundle }], true],
+  ['示例', [{ label: '示例应用', bundleName: bundle }], false],
+  ['同名', [{ label: '同名', bundleName: bundle }, { label: '同名', bundleName: 'demo.other' }], false],
+  ['失效', [{ label: '失效', bundleName: 'bad.bundle;cmd' }], false],
+  ['未知;命令', [], false],
+]) {
+  const calls = [], writes = [];
+  const session = { async exec(_, command, opts) {
+    calls.push(command);
+    opts.onDispatch?.();
+    if (command === 'bm dump -a -l') return { ok: true, output: JSON.stringify(apps) };
+    if (command === query) return { ok: true, output: metadata(bundle, main, [visible(main)]) };
+    return success;
+  } };
+  const reply = await hdc.launch(port, label, undefined, { session, onDispatch: () => writes.push(calls.at(-1)) });
+  assert.equal(reply.ok, expected);
+  assert.equal(reply.bundle, expected ? bundle : undefined);
+  assert.deepEqual(calls, expected ? ['bm dump -a -l', query, start + ' -a ' + main] : ['bm dump -a -l']);
+  assert.deepEqual(writes, expected ? [start + ' -a ' + main] : []);
+}
+{
+  const browser = 'com.huawei.hmos.browser';
+  const calls = [];
+  const session = { async exec(_, command) {
+    calls.push(command);
+    if (command === 'bm dump -a -l') return { ok: true, output: JSON.stringify([{ label: '浏览器', bundleName: browser }]) };
+    if (command === 'bm dump -n ' + browser) return { ok: true, output: metadata(browser, 'Browser', [visible('Browser')]) };
+    return success;
+  } };
+  const result = await hdc.launch(port, '华为浏览器', undefined, { session });
+  assert.equal(result.bundle, browser);
+  assert.deepEqual(calls, ['bm dump -a -l', 'bm dump -n ' + browser, 'aa start -b ' + browser + ' -a Browser']);
+}
 for (const actual of ['TestAbility', main]) {
   const data = metadata(bundle, main, [visible('OtherAbility'), visible(actual)]);
   assert.ok((await launchWith(data, undefined, success, [query, start + ' -a ' + actual])).ok);

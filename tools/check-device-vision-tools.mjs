@@ -56,8 +56,11 @@ class TestStore extends AttachmentStore {
   }
 }
 
-let request, reply, vision = true;
+let request, reply, deadlineMs, vision = true;
+const timers = mock.method(globalThis, 'setTimeout');
 mock.method(http, 'request', (_options, respond) => {
+  // postJson 在发请求前设置截止时间。记录实际传给计时器的值，无需真实等待。
+  deadlineMs = timers.mock.calls.at(-1)?.arguments[1];
   const req = new EventEmitter();
   req.end = payload => {
     request = JSON.parse(payload);
@@ -130,10 +133,71 @@ try {
   console.log('OK  工具附带可还原的图片，DeepSeek 与 pi-ai 均接收图片块，文本保留坐标映射');
 
   const region = { left: 0, top: 0, right: 40, bottom: 20 };
-  await run('device_screen', { region }, screenshot);
-  assert.equal(request, null);
+  for (const frameId of ['', '  ']) {
+    const ordinary = await run('device_screen', { frameId, wait_ms: 100 }, screenshot);
+    assert.equal(ordinary.message.content[1]?.type, 'image');
+    assert.equal(request.wait_ms, 100);
+    assert.ok(!('frameId' in request));
+  }
+  for (const input of [{ region }, { frameId: ' ', region }, { frameId: 'frame1' },
+    { frameId: 'frame1', region: { ...region, right: 0 } }]) {
+    assert.match((await run('device_screen', input, screenshot)).text, /frameId.*region/);
+    assert.equal(request, null);
+  }
   await run('device_screen', { frameId: 'frame1', region }, screenshot);
   assert.deepEqual(request.region, region);
+  const strokes = [{ action: 'stroke', points: [[1, 1], [12, 4], [20, 9]] },
+    { action: 'stroke', points: [[22, 10], [17, 1]] }];
+  const drawn = await run('device_actions', { frameId: 'frame1', actions: strokes }, {
+    ...screenshot, frameId: 'frame-drawn', executed: 2, total: 2, action_sent: true,
+  });
+  assert.deepEqual(request.actions, strokes);
+  assert.equal(JSON.parse(drawn.text).executed, 2);
+  assert.equal(drawn.message.content[1]?.type, 'image');
+  const batch = Array.from({ length: 8 }, (_, i) => ({ action: 'stroke', points: [[1, i], [5, i + 1]] }));
+  const done = { ...screenshot, executed: batch.length, total: batch.length, action_sent: true };
+  await run('device_actions', { frameId: 'frame1', actions: batch }, done);
+  const shortMs = deadlineMs;
+  batch[0].points = Array.from({ length: 256 }, (_, i) => [i % 64, i % 32]);
+  await run('device_actions', { frameId: 'frame1', actions: batch }, done);
+  const longMs = deadlineMs;
+  assert.ok(longMs > 60000 && longMs > shortMs, '长轨迹自动延长 HTTP 截止时间');
+  batch[0].duration_ms = 12500;
+  const complete = await run('device_actions', { frameId: ' frame1 ', actions: batch }, done);
+  assert.ok(deadlineMs > longMs, '客户端预算也应计入指定的笔画时长');
+  assert.equal(request.frameId, 'frame1');
+  assert.deepEqual(request.actions, batch);
+  assert.equal(JSON.parse(complete.text).executed, 8);
+  assert.equal(complete.message.content[1].type, 'image');
+  console.log('OK  多笔长轨迹和总时长完整传给宿主，客户端超时随点数和指定时长延长');
+
+  const badStroke = await run('device_actions', { frameId: 'frame1', actions: [
+    batch[0], { action: 'stroke', points: [[2, 3]] },
+  ] }, {
+    ok: false, code: 'invalid_plan', step: 2, issue: 'stroke_format', error: 'PRIVATE_INPUT', action_sent: false,
+  });
+  const badReceipt = JSON.parse(badStroke.text);
+  assert.match(badReceipt.screen, /第2步.*至少两个.*duration_ms.*frameId/);
+  assert.equal(badReceipt.action_sent, false);
+  const interrupted = await run('device_actions', { frameId: 'frame1', actions: batch }, {
+    ok: true, reason: 'input_unknown', executed: 0, action_sent: true,
+    stroke: { confirmed: 7, total: 255, detail: 'timeout', raw: 'PRIVATE_INPUT' },
+  });
+  const interruptedReceipt = JSON.parse(interrupted.text);
+  assert.deepEqual(interruptedReceipt.stroke, { confirmed: 7, total: 255, detail: 'timeout' });
+  assert.equal(interruptedReceipt.executed, 0, '部分线段已确认不等于整笔完成');
+  assert.equal(interruptedReceipt.action_sent, true);
+  assert.match(interruptedReceipt.note, /勿重复/);
+  const untrusted = await run('device_actions', { frameId: 'frame1', actions: batch }, {
+    ok: false, code: 'interaction_cancelled', action_sent: true,
+    stroke: { confirmed: 0, total: 255, detail: 'PRIVATE_INPUT' },
+  });
+  assert.deepEqual(JSON.parse(untrusted.text).stroke, { confirmed: 0, total: 255 });
+  const oversized = await run('device_actions', { frameId: 'frame1', actions: batch }, {
+    ok: false, code: 'request_too_large', action_sent: false, error: 'PRIVATE_INPUT',
+  });
+  assert.match(JSON.parse(oversized.text).screen, /1 MiB/);
+  console.log('OK  拒绝时定位具体步骤，部分笔画仅返回确认进度和已知原因，不泄漏输入或原始回执');
   const actions = [{ action: 'click', x: 4, y: 5 }, { action: 'hotkey', keys: ['CTRL', 'A'] },
     { action: 'type', text: 'PRIVATE_INPUT' }, { action: 'key', key: 'ENTER' }];
   const args = { frameId: 'frame1', actions };
@@ -151,6 +215,12 @@ try {
   assert.equal(JSON.parse(rejected.text).reason, 'stale_frame');
   assert.equal(JSON.parse(rejected.text).action_sent, false);
   assert.equal(rejected.message.content.length, 1);
+  const desktop = await run('device_screen', {}, { ok: false, code: 'screen_window' });
+  assert.match(JSON.parse(desktop.text).screen, /device_launch.*device_key.*device_observe.*device_tap/);
+  const launched = await run('device_launch', { bundle: '绘图' }, { ok: true, bundle: 'test.drawing' });
+  assert.equal(request.action, 'launch');
+  assert.equal(request.bundle, '绘图');
+  assert.match(launched.text, /test\.drawing/);
   const noPicture = await run('device_actions', args, {
     ok: true, action_sent: true, executed: 1, total: 4, reason: 'input_unknown',
   });
@@ -163,7 +233,7 @@ try {
   const broken = await run('device_screen', {}, { ...screenshot, image: { ...image, data: 'PRIVATE_INPUT' } });
   assert.equal(broken.message.content.length, 1);
   assert.match(broken.text, /device_observe/);
-  await run('device_actions', { ...args, actions: Array(7).fill(actions[0]) }, screenshot);
+  await run('device_actions', { ...args, actions: [] }, screenshot);
   assert.equal(request, null);
   vision = false;
   for (const [name, input] of [['device_screen', {}], ['device_actions', args]]) {

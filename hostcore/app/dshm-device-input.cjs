@@ -21,6 +21,27 @@ for (const name of ['LEFT', 'RIGHT', 'UP', 'DOWN', 'HOME', 'END']) {
 const pixel = n => Number.isSafeInteger(n) && n >= 0 && n <= 65535;
 const denied = (code, error) => ({ ok: false, code, error });
 
+const SEGMENT_MS = 84;
+// 限制的是单次 HDC 占用时间，整笔可以跨任意多批。批间可以停下或切换指令。
+const BATCH_SEGMENTS = 6;
+function validPath(points) {
+  if (!Array.isArray(points) || points.length < 2) return false;
+  for (let i = 0; i < points.length; i++) {
+    const p = Object.getOwnPropertyDescriptor(points, i)?.value;
+    if (!Array.isArray(p) || p.length !== 2 ||
+        !pixel(Object.getOwnPropertyDescriptor(p, 0)?.value) ||
+        !pixel(Object.getOwnPropertyDescriptor(p, 1)?.value)) return false;
+  }
+  return true;
+}
+
+// 作为一个 shell 参数逐字传给 uitest，单引号通过结束引用、转义、重新引用表示。
+function textArgument(text) {
+  if (typeof text !== 'string' || !text.length || /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(text)) return null;
+  const quoted = "'" + text.replaceAll("'", "'\\''") + "'";
+  return Buffer.byteLength(quoted) <= 65536 ? quoted : null;
+}
+
 function validateAction(op) {
   if (!op || typeof op !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(op))) return false;
   const fields = Reflect.ownKeys(op);
@@ -30,24 +51,76 @@ function validateAction(op) {
   switch (op.action) {
     case 'click': case 'double_click': case 'right_click': case 'move': case 'long_press':
       return exact('x', 'y') && point;
+    case 'stroke':
+      return validPath(op.points) && (exact('points') || (exact('points', 'duration_ms') &&
+        Number.isSafeInteger(op.duration_ms) && op.duration_ms > 0 && op.duration_ms <= 15000 * (op.points.length - 1)));
     case 'scroll':
-      return point && ((exact('x', 'y', 'dy') && Number.isSafeInteger(op.dy) && op.dy !== 0 && pixel(op.y - op.dy)) ||
-        (exact('x', 'y', 'dx') && Number.isSafeInteger(op.dx) && op.dx !== 0 && pixel(op.x - op.dx)));
+      return point && (exact('x', 'y', 'dy') || exact('x', 'y', 'dx') || exact('x', 'y', 'dx', 'dy')) &&
+        (!('dx' in op) || (Number.isSafeInteger(op.dx) && pixel(op.x - op.dx))) &&
+        (!('dy' in op) || (Number.isSafeInteger(op.dy) && pixel(op.y - op.dy))) && !!(op.dx || op.dy);
     case 'drag':
       return point && pixel(op.to_x) && pixel(op.to_y) && (op.x !== op.to_x || op.y !== op.to_y) &&
         (exact('x', 'y', 'to_x', 'to_y') || (exact('x', 'y', 'to_x', 'to_y', 'duration_ms') &&
           Number.isSafeInteger(op.duration_ms) && op.duration_ms >= 1 && op.duration_ms <= 15000));
     case 'key':
-      return exact('key') && KEYS.has(op.key);
+      return exact('key') && typeof op.key === 'string' && KEYS.has(op.key.toUpperCase());
     case 'hotkey':
       return exact('keys') && Array.isArray(op.keys) && [2, 3].includes(op.keys.length) &&
-        op.keys.every(k => typeof k === 'string' && /^[A-Z]+$/.test(k)) && CHORDS.has(op.keys.join('+'));
+        op.keys.every(k => typeof k === 'string' && /^[a-z]+$/i.test(k)) && CHORDS.has(op.keys.join('+').toUpperCase());
     case 'type':
-      // 与 inputText 的单引号字符串约束一致，另拒绝控制符、换行及无效代理项。
-      return exact('text') && typeof op.text === 'string' && op.text.length > 0 && op.text.length <= 500 &&
-        !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}'"\x60;&|$<>\\]/u.test(op.text);
+      return exact('text') && textArgument(op.text) !== null;
     default: return false;
   }
+}
+
+async function drawStroke(io, port, opts, op) {
+  const total = op.points.length - 1;
+  const duration = Math.max(total, op.duration_ms ?? total * SEGMENT_MS);
+  const at = i => Math.round(i * duration / total);
+  const batchSize = Math.max(1, Math.min(BATCH_SEGMENTS, Math.floor(1500 * total / duration)));
+  const progress = { confirmed: 0, total };
+  const stop = (code, detail) => ({ ok: false, code, stroke: { ...progress, detail } });
+  // -T -m 的多个坐标对会变成多指触控。每段独立划动，批次边界沿用上一段的终点。
+  for (let start = 0; start < total; start += batchSize) {
+    const end = Math.min(total, start + batchSize);
+    if (opts.signal?.aborted) return stop('interaction_cancelled', 'cancelled');
+    if (opts.beforeStrokeBatch) {
+      const reason = await opts.beforeStrokeBatch(op.points.slice(start, end + 1));
+      if (reason) return stop(reason, 'interrupted');
+    }
+    if (opts.signal?.aborted) return stop('interaction_cancelled', 'cancelled');
+    const commands = [], expected = [], times = [];
+    for (let i = start; i < end; i++) {
+      const [x, y] = op.points[i], [tx, ty] = op.points[i + 1];
+      const ms = at(i + 1) - at(i);
+      commands.push(`uinput -T -m ${x} ${y} ${tx} ${ty} ${ms}`);
+      expected.push(`startX:${x}, startY:${y}, endX:${tx}, endY:${ty}`, 'fingerCount:1');
+      times.push('smoothTimeMs:' + ms);
+    }
+    // 触摸时间之外，还要给每个 uinput 进程的启动和本次 HDC 往返留时间。
+    const commandTimeoutMs = 2000 + 500 * commands.length + at(end) - at(start);
+    let result;
+    try {
+      result = await io.runShell(port, commands.join(' && '), { ...opts, commandTimeoutMs });
+    } catch {
+      return opts.signal?.aborted ? stop('interaction_cancelled', 'cancelled') : stop('input_unknown', 'transport');
+    }
+    if (!result?.ok || result.error || typeof result.output !== 'string') {
+      return stop('input_unknown', result?.error === '命令执行超时' ? 'timeout' : 'transport');
+    }
+    const lines = result.output.replace(/\0+$/, '').split(/\r?\n/).map(s => s.trim()).filter(s =>
+      s && s !== 'keepTimeMs:0' && !s.startsWith('If the command does not work as expected,'));
+    const actual = lines.filter(s => !s.startsWith('smoothTimeMs:'));
+    const timing = lines.filter(s => s.startsWith('smoothTimeMs:'));
+    if (actual.length !== expected.length || actual.some((s, i) => s !== expected[i]) ||
+        (timing.length && (timing.length !== times.length || timing.some((s, i) => s !== times[i])))) {
+      return stop('input_unknown', 'ack');
+    }
+    progress.confirmed = end;
+    opts.onStrokeProgress?.(progress);
+    if (opts.signal?.aborted) return stop('interaction_cancelled', 'cancelled');
+  }
+  return { ok: true };
 }
 
 // 仅接受与这一次指针动作完全相符的回显。uinput 成功及失败都可能正常关闭 HDC 通道。
@@ -79,10 +152,13 @@ async function performAction(io, port, opts, op) {
   let result, lines;
   try {
     switch (action) {
+      case 'stroke':
+        return await drawStroke(io, port, opts, op);
       case 'move': case 'right_click': case 'drag': {
         const spec = mouse(op);
         lines = spec.lines;
-        result = await io.runShell(port, spec.command, opts);
+        result = await io.runShell(port, spec.command, action === 'drag'
+          ? { ...opts, commandTimeoutMs: 3000 + (op.duration_ms ?? 400) } : opts);
         break;
       }
       case 'click': case 'double_click': {
@@ -104,16 +180,16 @@ async function performAction(io, port, opts, op) {
         break;
       }
       case 'key': {
-        const code = KEYS.get(op.key);
+        const code = KEYS.get(op.key.toUpperCase());
         result = io.key && typeof code === 'string' ? await io.key(port, code, opts) : await send('keyEvent ' + code);
         break;
       }
       case 'hotkey':
         // 单次组合键事件交给 uitest 成对释放，禁止拆成可被中断的多次 keyDown/keyUp。
-        result = await send('keyEvent ' + CHORDS.get(op.keys.join('+')));
+        result = await send('keyEvent ' + CHORDS.get(op.keys.join('+').toUpperCase()));
         break;
       case 'type':
-        result = io.inputText ? await io.inputText(port, op.text, opts) : await send(`text '${op.text}'`);
+        result = io.inputText ? await io.inputText(port, op.text, opts) : await send('text ' + textArgument(op.text));
         break;
     }
     if (opts.signal?.aborted) return cancelled();
@@ -130,4 +206,4 @@ async function performAction(io, port, opts, op) {
   }
 }
 
-module.exports = { validateAction, performAction };
+module.exports = { validateAction, performAction, textArgument };

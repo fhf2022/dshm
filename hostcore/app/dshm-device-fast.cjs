@@ -6,6 +6,7 @@ const { setTimeout: wait } = require('node:timers/promises');
 const { pageIntent, pageNumber, accepts, predict, sampleDelay } = require('./dshm-interaction.cjs');
 const { localTap, browserAddress, addressHit } = require('./dshm-device-local.cjs');
 const { createVision } = require('./dshm-device-vision.cjs');
+const { ALL_WINDOWS } = require('./dshm-device-screen.cjs');
 
 function rect(bounds) {
   const match = /^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$/.exec(bounds);
@@ -242,12 +243,15 @@ function frameSampler(io) {
     clearTimeout(reference.timer);
     reference = undefined;
   }
-  function saveReference(sid, state, port, opts, sample) {
+  function saveReference(sid, state, port, opts, frame) {
     clearReference();
-    if (!sid || !state || !sample?.ok) return;
+    if (!sid || !state || !frame?.ok || !frame.samples) return;
     const timer = setTimeout(() => clearReference(sid), 30000);
     timer.unref?.();
-    reference = { sid, state, port, host: opts.host, sample, timer };
+    // 直接沿用视觉回图已有的小图，无需重新采样，也不额外保留 JPEG。
+    const { window, geometry, samples, masked } = frame;
+    const bundle = opts.bundle ?? state.observed?.bundle;
+    reference = { sid, state, port, host: opts.host, bundle, timer, sample: { window, geometry, samples, masked } };
   }
   // 已发出的 HDC 读取不能靠关闭共用连接来取消。只解除等待，迟到帧不得入缓存或授权输入。
   function collect(request, signal, deadline) {
@@ -273,12 +277,13 @@ function frameSampler(io) {
     pending.controller.abort();
     pending = undefined;
   }
+  function markAction(state) {
+    if (reference && reference.state === state) reference.afterAction = true;
+    if (state?.observed) state.observed.afterAction = true;
+  }
   function prime(port, opts, sid, state, bundle, seed = false) {
     cancel();
     if (!bundle) return;
-    if (!seed && reference && reference.state === state && reference.port === port && reference.host === opts.host) {
-      reference.afterAction = true;
-    }
     const controller = new AbortController();
     const job = pending = { sid, state, port, host: opts.host, bundle, controller, seed };
     job.timer = setTimeout(() => {
@@ -308,7 +313,7 @@ function frameSampler(io) {
     const baseline = state?.observed;
     const filter = { ...opts, bundle: p.bundle, transient: true };
     const prior = reference && reference.state === state && reference.port === port && reference.host === opts.host &&
-      (!p.bundle || p.bundle === baseline?.bundle) ? reference : undefined;
+      (!p.bundle || !reference.bundle || p.bundle === reference.bundle) ? reference : undefined;
     clearReference();
     const visual = verify && io.sampleScreen;
     let initial, pictures = 0, trees = 0;
@@ -361,10 +366,13 @@ function frameSampler(io) {
       previous = mark;
     }
     if (visual) {
-      let first = base, prev, failed = false, sampleMs = 0;
+      // 连续查变化时上一张实拍已是相邻帧。写入后要重新等反馈，不能用动作前的画面判断已稳定。
+      const adjacent = base && !prior.afterAction && !target;
+      let first = base, prev = adjacent ? base : undefined, failed = false, sampleMs = 0;
+      const limit = target ? 5 : adjacent ? 2 : 3;
       // 留出最后一次真实定位的时间，防止微小文字变化被降采样漏掉。
       const reserve = target ? Math.max(p.bundle ? 1350 : 1800, readMs + 120) : 0;
-      while (pictures + trees < (target ? 5 : 6)) {
+      while (pictures + trees < limit) {
         const delay = pictures ? sampleDelay(pictures, changed, sampleMs) : 0;
         if (!initial && Date.now() + delay + (sampleMs || 500) + reserve >= deadline) break;
         if (delay) await wait(delay, undefined, { signal });
@@ -387,7 +395,7 @@ function frameSampler(io) {
         }
         first ??= current;
         const delta = screenDifference(first, current);
-        const motion = prev && screenDifference(prev, current);
+        const motion = prev === first ? delta : prev && screenDifference(prev, current);
         if ((focus && current.window !== focus) || delta === null || motion === null) {
           reason = 'window_changed';
           stable = false;
@@ -397,7 +405,7 @@ function frameSampler(io) {
         stable = motion === false;
         prev = current;
         if (target && changed) break;
-        if (!target && stable && (!base || changed)) {
+        if (!target && stable && (!base || adjacent || changed)) {
           reason = changed ? 'changed_and_stable' : 'stable';
           break;
         }
@@ -429,10 +437,11 @@ function frameSampler(io) {
       changed = stable = reused = false;
       polls = trees;
     }
+    if (verify && !target && !baseline?.afterAction) previous = baseline;
     for (;;) {
       if (polls) {
         const delay = sampleDelay(polls, changed, readMs);
-        if (trees + pictures >= 6 || Date.now() + delay + readMs >= deadline) break;
+        if (trees + pictures >= (target ? 6 : 3) || Date.now() + delay + readMs >= deadline) break;
         await wait(delay, undefined, { signal });
         if (Date.now() >= deadline) break;
       }
@@ -456,7 +465,7 @@ function frameSampler(io) {
       if (target) {
         matched = hasTarget(last, target);
         if (matched) { reason = 'target_seen'; break; }
-      } else if (stable && (!baseline || changed)) {
+      } else if (stable && (!baseline?.afterAction || changed)) {
         reason = changed ? 'changed_and_stable' : 'stable';
         break;
       }
@@ -469,7 +478,7 @@ function frameSampler(io) {
     const verification = report({ reason, changed, stable, ...(target ? { matched } : {}) });
     return { ...last, verification };
   }
-  return { cancel, prime, read, clearReference };
+  return { cancel, prime, read, clearReference, saveReference, markAction };
 }
 
 function createDeviceFast(ctx, io) {
@@ -523,7 +532,7 @@ function createDeviceFast(ctx, io) {
     speech.set(sid, ticket);
     if (owner && owner.sid === sid && !['observe', 'screen'].includes(owner.action)) {
       const state = sessions.get(sid);
-      if (state) state.needsObservation = true;
+      if (state && owner.sent) state.needsObservation = 'sent';
       interrupt(owner, 'speech');
     }
     return () => { if (speech.get(sid) === ticket) speech.delete(sid); };
@@ -558,7 +567,8 @@ function createDeviceFast(ctx, io) {
     const inFlight = owner?.sid === sid;
     stop(sid, true);
     state.calls.clear();
-    state.needsObservation = true;
+    if (inFlight && owner.sent) state.needsObservation = 'sent';
+    else state.needsObservation ||= 'steer';
     io.diag?.('device-fast ' + JSON.stringify({ action: 'steer', status: 'pending',
       pending: box.pending.size, in_flight: inFlight, revision: state.revision }));
   }
@@ -592,7 +602,7 @@ function createDeviceFast(ctx, io) {
       const revision = (previous?.revision || 0) + 1;
       setSession(sid, { goal, repeat, prefetch, calls: new Map(), revision, paused,
         voice: d.source?.rpcId?.startsWith('ball-') === true,
-        steering, needsObservation: steered || !!previous?.needsObservation, route: previous?.route });
+        steering, needsObservation: previous?.needsObservation, route: previous?.route });
       if (steered) io.diag?.('device-fast ' + JSON.stringify({ action: 'steer',
         status: paused ? 'paused' : 'admitted', pending: steering.pending.size, revision }));
     }
@@ -644,7 +654,12 @@ function createDeviceFast(ctx, io) {
   // 每轮只留一个生产者。决策期间短暂采样，动作后必须重新读取，不用历史分页快照。
   function track(sid, frame, port, opts, state) {
     discard();
-    if (!sid || !frame?.ok || !frame.window) return;
+    if (!sid || !frame?.ok) return;
+    // 桌面等系统界面可能只有节点而没有唯一应用窗口。记住这一次观察，不能用于连击或条件拖动。
+    if (!frame.window) {
+      if (frame.snapshotId && frame.nodes?.length) source = { sid, frame, port };
+      return;
+    }
     const track = source = { sid, frame, hash: digest(frame), port, opts: { ...opts, bundle: frame.bundle },
       reads: { inspector: 0, full: 0 } };
     if (io.sampleScreen) {
@@ -679,7 +694,7 @@ function createDeviceFast(ctx, io) {
   }
 
   async function active(port, opts, frame) {
-    const current = await io.runShell(port, "hidumper -s WindowManagerService -a '-a'", opts);
+    const current = await io.runShell(port, ALL_WINDOWS, opts);
     opts.ball = current.ok ? ballBounds(current.output) : null;
     return current.ok && current.output.match(/^Focus window:\s*(\d+)/m)?.[1] === frame.window.id;
   }
@@ -688,7 +703,7 @@ function createDeviceFast(ctx, io) {
     const started = Date.now();
     const { signal } = lease.controller;
     const saved = source;
-    if (!saved || saved.sid !== lease.sid || saved.port !== port || saved.frame.snapshotId !== p.snapshotId ||
+    if (!saved?.frame.window || saved.sid !== lease.sid || saved.port !== port || saved.frame.snapshotId !== p.snapshotId ||
         started - saved.frame.capturedAt > 30000) return error('stale_frame', '快照已失效，请重新观察');
     discard(); // 单次消费，包括验证失败的尝试。
     const series = p.action === 'tap' && p.beats !== undefined;
@@ -846,10 +861,10 @@ function createDeviceFast(ctx, io) {
     };
     if (owner) return deny('control_busy', '设备正在执行另一项操作，旧动作不会排队');
     if (action === 'observe' && ((p.verify_change !== undefined && typeof p.verify_change !== 'boolean') ||
-        (p.until_text !== undefined && (typeof p.until_text !== 'string' || !p.until_text.trim() || p.until_text.trim().length > 64)) ||
+        (p.until_text !== undefined && (typeof p.until_text !== 'string' || !p.until_text.trim())) ||
         ((p.verify_change !== undefined || p.until_text !== undefined) &&
           [p.snapshotId, p.full, p.limit, p.offset].some(v => v !== undefined)))) {
-      return deny('invalid_verification', '等待验证不能使用旧快照或分页，目标文字限 1–64 字符');
+      return deny('invalid_verification', '等待验证不能使用旧快照或分页，目标文字不能为空');
     }
     const opts = options(port, base);
     const sid = p.origin?.sessionId;
@@ -865,8 +880,16 @@ function createDeviceFast(ctx, io) {
     }
     if (matched) state.calls.delete(id);
     if (((sid && id) || visual) && !matched) return deny('stale_call', '旧指令的工具调用已失效，请根据最新消息重新判断。');
-    if (state?.needsObservation && ['tap', 'swipe', 'input', 'key', 'actions'].includes(p.action)) {
-      return deny('observe_after_steer', '操作前请重新观察当前窗口，不要沿用旧坐标。');
+    // 新指令已生效，普通 HDC 操作不依赖应用窗口。旧调用、旧快照与批量操作仍按各自的规则处理。
+    const pointer = action === 'tap' || action === 'swipe';
+    const latest = matched && source?.sid === sid && source.port === port &&
+      Date.now() - source.frame.capturedAt <= 30000 ? source.frame : null;
+    const directPointer = pointer && p.beats === undefined && p.anchor_text === undefined &&
+      (p.snapshotId === undefined || (action === 'tap' && latest && !latest.window && latest.snapshotId === p.snapshotId));
+    const navigation = action === 'key' && (p.name === 'Home' || p.name === 'Back');
+    if (state?.needsObservation && !navigation && (pointer || ['input', 'key', 'actions'].includes(action))) {
+      if (state.needsObservation === 'sent') return deny('observe_after_steer', '上次输入已派发但结果未知，请先观察，勿重复操作。');
+      if (!directPointer) return deny('observe_after_steer', '请先观察新窗口。返回、回桌面和普通点击滑动可直接操作。');
     }
     if (state?.pageCommit && ['tap', 'swipe', 'key', 'actions'].includes(p.action)) {
       const { verified } = state.pageCommit;
@@ -875,28 +898,18 @@ function createDeviceFast(ctx, io) {
         : '本轮已派发翻页，结果待核对。此次操作未执行，只能观察当前页面，不可补点。', { verified });
     }
     if (p.beats !== undefined && p.action !== 'tap') return deny('invalid_plan', '仅点击支持短序列');
-    const guardedWrite = p.beats !== undefined || (p.action === 'tap' || p.action === 'swipe') &&
-      (p.snapshotId !== undefined || p.anchor_text !== undefined);
+    const guardedWrite = pointer && !directPointer;
     if (guardedWrite && !matched) return deny('stale_call', '当前会话的调用已过期，请重新观察');
     const lease = owner = { sid, action, controller: new AbortController(), sent: false };
     if (!visual) vision.clear();
     if (action !== 'observe') sampler.cancel();
-    const planFeedback = result => {
-      if (matched && action === 'launch' && result?.ok && state.observed?.bundle !== p.bundle) {
-        state.observed = null;
-        sampler.clearReference(sid);
-      }
-      if (!matched || !state.voice || !result?.ok || result.follow_up || result.sequence ||
-          lease.controller.signal.aborted || sessions.get(sid) !== state || p.name === 'Power') return;
-      sampler.prime(port, opts, sid, state, action === 'launch' ? p.bundle : state.observed?.bundle);
-    };
     const cancel = () => interrupt(lease, 'request_closed');
     response?.once('close', cancel);
     try {
       if (response?.destroyed) cancel();
       lease.controller.signal.throwIfAborted();
       if (visual) {
-        if (!io.captureScreen || !io.focusScreen || !io.sampleScreen) {
+        if (!io.captureScreen || !io.focusScreen) {
           return deny('screen_unavailable', '视觉工具不可用，请改用 device_observe。');
         }
         discard();
@@ -904,11 +917,12 @@ function createDeviceFast(ctx, io) {
         state.observed = null;
         const result = await vision.run(port, opts, p, state, lease, blocked);
         lease.controller.signal.throwIfAborted();
+        if (result.frameId) sampler.saveReference(sid, state, port, opts, lease.screenSample);
         lease.status = result.reason || result.code || 'ok';
         lease.executed = result.executed;
         if (lease.sent) {
           state.misses = undefined;
-          state.needsObservation = !result.frameId;
+          state.needsObservation = result.frameId ? false : 'sent';
         }
         return result;
       }
@@ -921,7 +935,7 @@ function createDeviceFast(ctx, io) {
         lease.controller.signal.throwIfAborted();
         if (!result.ok) lease.status = 'observe_failed';
         if (result.screen_only) return result;
-        if (matched && !p.snapshotId && result.ok && result.window) {
+        if (matched && !p.snapshotId && result.ok && (result.window || result.nodes?.length)) {
           state.needsObservation = false;
           state.observed = observationMark(result);
         }
@@ -932,14 +946,21 @@ function createDeviceFast(ctx, io) {
       }
       if (guardedWrite) {
         const result = await guarded(port, p, state, lease);
-        if (lease.sent) state.misses = undefined;
+        if (lease.sent) {
+          state.misses = undefined;
+          sampler.markAction(state);
+        }
         lease.status = result.follow_up?.status || result.code || (result.ok ? 'ok' : 'error');
-        planFeedback(result);
+        // 只有显式快照操作预读反馈。直接 HDC 操作按需验证。
+        if (state.voice && result.ok && !result.follow_up && !result.sequence &&
+            !lease.controller.signal.aborted && sessions.get(sid) === state) {
+          sampler.prime(port, opts, sid, state, state.observed?.bundle);
+        }
         return result;
       }
       if (p.action === 'tap' && state?.misses) {
         // 失败的快照已被消费，不能在下一次调用省略快照直接落到普通点击。
-        const same = source?.sid === sid && tapKey(source.frame, p) === state.misses.key;
+        const same = source?.sid === sid && source.frame.window && tapKey(source.frame, p) === state.misses.key;
         if (same && state.misses.count >= 3) return unstableTarget(state, id);
         if (source?.sid !== sid || same) {
           return deny('stale_frame', '目标曾发生变化，请附最新快照校验，不能省略 snapshotId');
@@ -947,28 +968,36 @@ function createDeviceFast(ctx, io) {
       }
       discard();
       const ordinaryOpts = { ...base, session: opts.session, signal: lease.controller.signal };
+      if (matched && action === 'tap') ordinaryOpts.accessibilityDoubleTap = latest?.accessibilityDoubleTap === true;
       if (Date.now() < ballAliveUntil && ['tap', 'swipe'].includes(p.action)) {
-        const current = await io.runShell(port, "hidumper -s WindowManagerService -a '-a'", ordinaryOpts);
+        const current = await io.runShell(port, ALL_WINDOWS, ordinaryOpts);
         lease.controller.signal.throwIfAborted();
         if (!current.ok) return deny('window_unknown', '无法核实悬浮窗位置，未操作');
         const ball = ballBounds(current.output);
+        ordinaryOpts.windowTable = current.output;
         ordinaryOpts.blocked = (x, y) => blocked(ball, x, y);
       }
       const result = await ordinary({ ...ordinaryOpts,
         onDispatch: () => { if (p.action !== 'observe') lease.sent = true; } });
       lease.controller.signal.throwIfAborted();
-      if (state && result?.ok) state.misses = undefined;
+      if (state && result?.ok) {
+        state.misses = undefined;
+        if (navigation || action === 'launch') {
+          state.observed = null;
+          sampler.clearReference(sid);
+        } else sampler.markAction(state);
+      }
       if (!result?.ok) lease.status = result?.code === 'floating_blocked' ? 'floating_blocked' : 'command_failed';
-      planFeedback(result);
       return result;
     } catch {
-      if (visual) {
-        vision.clear(sid);
-        if (lease.sent) state.needsObservation = true;
-      }
+      if (visual) vision.clear(sid);
+      if (lease.sent && sessions.has(sid)) sessions.get(sid).needsObservation = 'sent';
       lease.status = lease.controller.signal.aborted ? 'interaction_cancelled' : 'interaction_failed';
-      return error(lease.status,
+      const failed = error(lease.status,
         lease.controller.signal.aborted ? '新指令或取消已中止后续操作' : '实时操作未完成', lease.sent);
+      if (lease.stroke) failed.stroke = lease.stroke;
+      if (lease.executed !== undefined) failed.executed = lease.executed;
+      return failed;
     } finally {
       response?.off('close', cancel);
       owner = null;
@@ -980,7 +1009,7 @@ function createDeviceFast(ctx, io) {
           action, status: lease.status, action_sent: lease.sent, reason: lease.interruption,
           local_check: lease.local, address_check: lease.address, auto_slider: lease.autoSlider,
           effort: lease.effort, overlap_ms: overlap, timing_ms: t, reads: lease.reads, sequence: lease.sequence,
-          executed: lease.executed,
+          executed: lease.executed, stroke: lease.stroke,
         }));
       }
     }

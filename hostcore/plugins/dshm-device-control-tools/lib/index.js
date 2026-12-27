@@ -100,12 +100,23 @@ function postJson(baseUrl, body, token, signal, timeoutMs = 60000) {
   });
 }
 
+// 给长轨迹和多步操作预留执行时间。具体每批 HDC 的超时、取消由宿主处理。
+function requestTimeout(actions) {
+  let budget = 60000;
+  for (const op of actions || []) {
+    budget += 3000;
+    if (op?.action === 'stroke' && Array.isArray(op.points)) budget += op.points.length * 1000;
+    if (Number.isSafeInteger(op?.duration_ms) && op.duration_ms > 0) budget += op.duration_ms;
+  }
+  return Math.min(budget, 0x7fffffff);
+}
+
 async function call(action, params, exec) {
   const { baseUrl, token } = await hostConnection();
   // 仅信任工具执行上下文，不接受模型参数中的会话或调用标识。
   const session = exec?.agent?.session;
   const origin = { sessionId: session?.id ?? session?.header?.id, callId: exec?.callId };
-  return postJson(baseUrl, { action, ...params, origin }, token, exec?.signal);
+  return postJson(baseUrl, { action, ...params, origin }, token, exec?.signal, requestTimeout(params.actions));
 }
 
 function clip(text) {
@@ -189,7 +200,7 @@ function formatNodes(result, offset, limit, full = false, sameSummary) {
       return JSON.stringify({
         screen_only: true,
         verification: { source: 'screen', reason, polls, wait_ms, changed, stable, baseline, pictures, trees },
-        note: `${status}。仅核对画面，无定位快照，不能确认任务完成。点按前用普通 device_observe 重新定位，勿重复点击。No task confirmation or coordinates. Use device_observe() before tapping.`,
+        note: `${status}。不能确认任务完成。需要坐标时用 device_observe 重新定位，勿重复点击。`,
       });
     }
     header += `\n核验（${polls} 次，${wait_ms} ms）：${status}。画面变化或稳定不代表目标已完成，勿重复点击。`;
@@ -311,6 +322,13 @@ async function visualCall(ctx, action, args, exec) {
     receipt.executed = Number.isSafeInteger(result.executed) ? result.executed : null;
     receipt.total = args.actions.length;
     receipt.action_sent = typeof result.action_sent === 'boolean' ? result.action_sent : null;
+    const stroke = result.stroke;
+    if (Number.isSafeInteger(stroke?.confirmed) && Number.isSafeInteger(stroke.total)) {
+      receipt.stroke = { confirmed: stroke.confirmed, total: stroke.total };
+      if (['timeout', 'ack', 'transport', 'interrupted', 'cancelled'].includes(stroke.detail)) {
+        receipt.stroke.detail = stroke.detail;
+      }
+    }
     if (reason || receipt.executed !== receipt.total) receipt.note = receipt.action_sent === false
       ? '未派发动作。请核对失败原因。' : '按实际执行数核对结果，勿重复已派发的动作。';
   }
@@ -320,7 +338,18 @@ async function visualCall(ctx, action, args, exec) {
     image = await saveScreen(store, result.image).catch(() => null);
   }
   if (!image) {
-    receipt.screen = '无可用截图，请重新 device_screen 或改用 device_observe，勿使用旧坐标。';
+    if (reason === 'screen_window' && !receipt.action_sent) {
+      receipt.screen = '当前窗口无法截图。可直接 device_launch、device_key，或用 device_observe 读取控件后 device_tap，不要重复截图。';
+    } else if (reason === 'invalid_plan') {
+      const step = Number.isSafeInteger(result.step) ? '第' + result.step + '步' : '';
+      receipt.screen = step + (result.issue === 'stroke_format'
+        ? '需至少两个图内整数坐标 [x,y]，仅可另传正整数 duration_ms。'
+        : '请核对动作参数及图片坐标。') + '可用原 frameId 修正。';
+    } else if (reason === 'request_too_large') {
+      receipt.screen = '请求超过 1 MiB，请减少本轮动作或点数。';
+    } else {
+      receipt.screen = '无可用截图，请重新 device_screen 或改用 device_observe，勿使用旧坐标。';
+    }
     return { ok: false, text: JSON.stringify(receipt) };
   }
   Object.assign(receipt, { frameId, width, height });
@@ -336,10 +365,10 @@ function registerVisionTools(ctx) {
   const edge = { ...integer, required: true };
   ctx.tools.register(defineTool({
     name: 'device_screen',
-    description: '查看当前窗口。加载中可等 wait_ms 再看。放大时传上张图的 frameId 和 region。',
+    description: '查看当前窗口。普通截图传 {}。仅放大时传上张图的 frameId 和 region。',
     parameters: {
       frameId: { type: 'string' },
-      wait_ms: { type: 'integer', description: '0–3000' },
+      wait_ms: { type: 'integer', description: '仅加载时用，最小取图间隔 0–3000 毫秒' },
       region: {
         type: 'object', additionalProperties: false,
         properties: { left: edge, top: edge, right: edge, bottom: edge },
@@ -347,17 +376,18 @@ function registerVisionTools(ctx) {
     },
     output: visionOutput,
     async execute(args, exec) {
+      const frameId = args.frameId?.trim() || undefined;
       const r = args.region;
-      if ((args.frameId !== undefined || r) && (!r || !args.frameId?.trim() ||
+      if ((frameId || r) && (!r || !frameId ||
           r.left < 0 || r.top < 0 || r.left >= r.right || r.top >= r.bottom)) {
         return failText(new Error('放大需同时传 frameId 和有效 region，查看焦点窗口请传空对象'));
       }
-      return visualCall(ctx, 'screen', args, exec);
+      return visualCall(ctx, 'screen', { ...args, frameId }, exec);
     },
   }));
   ctx.tools.register(defineTool({
     name: 'device_actions',
-    description: '按最新图像素执行 1–6 步，自动回图。仅首步可定位，随后同焦点编辑。回车、换焦点、拖动或滚动须最后执行。敏感操作先确认。',
+    description: '按最新图片像素顺序执行同屏动作，自动回图。可合并点击、输入、回车或多笔绘制。敏感操作先确认。',
     parameters: {
       frameId: { type: 'string', required: true },
       actions: {
@@ -366,11 +396,12 @@ function registerVisionTools(ctx) {
           type: 'object', additionalProperties: false,
           properties: {
             action: { type: 'string', required: true, enum: ['click', 'double_click', 'right_click', 'move',
-              'long_press', 'scroll', 'drag', 'key', 'hotkey', 'type'] },
-            x: integer, y: integer, dx: integer, dy: { ...integer, description: '滚动用 dx 或 dy，正数向右或下浏览' },
-            to_x: integer, to_y: integer, duration_ms: integer,
-            key: { type: 'string', enum: ['ENTER', 'TAB', 'BACK', 'ESC', 'HOME', 'BACKSPACE', 'DELETE', 'SPACE',
-              'LEFT', 'RIGHT', 'UP', 'DOWN', 'MOVE_HOME', 'END', 'PAGE_UP', 'PAGE_DOWN'] },
+              'long_press', 'scroll', 'drag', 'stroke', 'key', 'hotkey', 'type'] },
+            points: { type: 'array', items: { type: 'array', items: integer },
+              description: 'stroke 传完整轨迹，至少两个 [x,y]。自动分段，段间抬手，需支持手指绘图。' },
+            x: integer, y: integer, dx: integer, dy: { ...integer, description: '滚动位移 dx、dy，正数向右或下浏览' },
+            to_x: integer, to_y: integer, duration_ms: { ...integer, description: 'stroke 或 drag 的总移动毫秒数' },
+            key: { type: 'string', description: 'ENTER TAB BACK ESC HOME BACKSPACE DELETE SPACE LEFT RIGHT UP DOWN MOVE_HOME END PAGE_UP PAGE_DOWN' },
             keys: { type: 'array', items: { type: 'string' }, description: 'Hotkey, e.g. ["CTRL","A"]' },
             text: { type: 'string', description: 'Text for type' },
           },
@@ -379,10 +410,10 @@ function registerVisionTools(ctx) {
     },
     output: visionOutput,
     async execute(args, exec) {
-      if (!args.frameId.trim() || !args.actions.length || args.actions.length > 6) {
-        return failText(new Error('请传最新 frameId 和 1–6 个动作'));
+      if (!args.frameId.trim() || !args.actions.length) {
+        return failText(new Error('请传最新 frameId 和非空动作列表'));
       }
-      return visualCall(ctx, 'actions', args, exec);
+      return visualCall(ctx, 'actions', { ...args, frameId: args.frameId.trim() }, exec);
     },
   }));
 }
@@ -408,11 +439,11 @@ function apply(ctx) {
   const summaries = new WeakMap();
   ctx.tools.register(defineTool({
     name: 'device_observe',
-    description: '默认读取控件、原始行号、物理像素坐标和 snapshotId。动作后一次等待，查画面用 verify_change，查可见文字用 until_text。等待时不传快照或分页参数。查详情可在30秒内用同一 bundle 和 snapshotId 翻页。Locate controls by default, check screen motion or wait for exact text.',
+    description: '读取控件、行号、物理坐标和 snapshotId。30秒内可用同包同快照翻页。动作后按需等画面或文字，等待时不传快照和分页参数。',
     parameters: {
       bundle: { type: 'string', description: '仅观察此包名对应的前台应用，例如 com.example.app' },
-      verify_change: { type: 'boolean', description: '传 true 优先只查画面变化和稳定性。screen_only 无坐标，不能确认任务完成。Screen changes alone do not prove success.' },
-      until_text: { type: 'string', description: '等待可见文字完全匹配（1–64 字符），返回控件树。Exact visible text, returns controls.' },
+      verify_change: { type: 'boolean', description: '查画面变化和稳定性。screen_only 无坐标，不能确认完成。' },
+      until_text: { type: 'string', description: '等待可见文字完全匹配，返回控件树。' },
       snapshotId: { type: 'string', description: '读取同一快照的详情或后续页时填写；省略则重新抓取界面' },
       full: { type: 'boolean', description: '按原始顺序分页，包含空容器、节点 ID 和更长文本，默认 false' },
       offset: { type: 'integer', description: '原始节点的零基偏移，默认0。大于0时自动按原始顺序分页' },
@@ -433,8 +464,8 @@ function apply(ctx) {
           return failText(new Error('verify_change 必须是布尔值'));
         }
         const target = typeof args.until_text === 'string' ? args.until_text.trim() : '';
-        if (args.until_text !== undefined && (!target || target.length > 64)) {
-          return failText(new Error('until_text 需要 1–64 个字符的目标文字'));
+        if (args.until_text !== undefined && !target) {
+          return failText(new Error('until_text 需要非空目标文字'));
         }
         const params = verify ? { bundle: args.bundle, verify_change: args.verify_change, until_text: target || undefined }
           : { snapshotId, bundle: args.bundle };
@@ -454,13 +485,13 @@ function apply(ctx) {
 
   ctx.tools.register(defineTool({
     name: 'device_tap',
-    description: '点击当前设备界面。优先附带本轮 device_observe 的最新 snapshotId，让宿主在点击前校验画面。可用 text 按可见文本模糊匹配并点击其中心，或给物理像素坐标 x/y。自动识别无障碍“单击聚焦、双击执行”提示并改用双击，也可显式传 double_click。危险动作（删除/支付/转账/卸载/清空/退出登录）必须先向用户确认。',
+    description: '直接点击可见文字或物理像素坐标，无需截图。文字优先精确匹配。危险操作先确认。',
     parameters: {
-      snapshotId: { type: 'string', description: '本轮观察的最新快照编号，过期后重新观察再决定是否点击' },
-      text: { type: 'string', description: '目标文本（模糊匹配，优先可点击节点）' },
+      snapshotId: { type: 'string', description: '普通点击省略。需复核应用窗口或连击时传最新控件快照。' },
+      text: { type: 'string', description: '目标文字或无障碍标签' },
       x: { type: 'integer', description: '物理像素 x（与 text 二选一）' },
       y: { type: 'integer', description: '物理像素 y（与 text 二选一）' },
-      double_click: { type: 'boolean', description: '是否使用双击；省略时根据界面无障碍提示自动判断' },
+      double_click: { type: 'boolean', description: '双击；默认单击，已知双击激活模式除外' },
       beats: {
         type: 'array',
         description: '仅用户明确要求在固定低风险面板连续点按或打节奏时用。2–6次，必传 snapshotId，不能同时传 x/y/text/double_click。',
@@ -514,7 +545,7 @@ function apply(ctx) {
 
   ctx.tools.register(defineTool({
     name: 'device_swipe',
-    description: '普通滑动用 direction 或起止物理坐标。用户要求文档滑块到指定状态后翻页时，传最新 snapshotId 和文档标题 anchor_text。若唯一水平滑块明确拖到最左或最右，省略四个坐标，宿主自动定位。其他情况四个坐标都应在滑块内。宿主并行预测并核对结果，follow_up.verified=true 表示已翻页完成，直接报告页码，勿再点按或重复观察。',
+    description: '按方向或起止物理坐标滑动。仅文档条件翻页传 snapshotId 和 anchor_text，坐标须在滑块内，唯一水平滑块拖到端点可省略坐标。follow_up.verified=true 时已翻页，直接报页码。',
     parameters: {
       snapshotId: { type: 'string', description: '文档条件翻页时与 anchor_text 一起使用的最新快照编号' },
       anchor_text: { type: 'string', description: '同一画面中唯一且拖动后位置稳定的文档标题原文，与 snapshotId 成对使用' },
@@ -566,7 +597,7 @@ function apply(ctx) {
 
   ctx.tools.register(defineTool({
     name: 'device_input',
-    description: '向当前获得焦点的输入框输入文本（先 device_tap 聚焦输入框）。不支持引号、分号、竖线、美元符号等组合字符。',
+    description: '向当前获得焦点的输入框输入单行文本，可含引号或链接。',
     parameters: {
       text: { type: 'string', required: true, description: '要输入的文本' },
     },
@@ -581,16 +612,16 @@ function apply(ctx) {
 
   ctx.tools.register(defineTool({
     name: 'device_launch',
-    description: '在当前设备上打开应用。只需提供 bundle 包名，宿主会查询已安装应用的主入口。仅明确知道其他入口时才填写 ability。启动成功无需再次启动。',
+    description: '按应用显示名直接打开已安装的应用。无需先截图或猜包名。',
     parameters: {
-      bundle: { type: 'string', required: true, description: '应用包名，例如 com.example.app' },
+      bundle: { type: 'string', required: true, description: '首选桌面名称，如“计算器”。也接受已知包名。' },
       ability: { type: 'string', description: 'Ability 名，可选' },
     },
     output,
     async execute(args, exec) {
       try {
         const result = await call('launch', { bundle: args.bundle, ability: args.ability }, exec);
-        return okText(`已尝试拉起 ${args.bundle}\n${String(result.output || '').trim()}`);
+        return okText(`已尝试拉起 ${result.bundle || args.bundle}\n${String(result.output || '').trim()}`);
       } catch (error) { return failText(error); }
     },
   }));

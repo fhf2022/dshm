@@ -11,7 +11,7 @@
  */
 import { common, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { FLOATING_MAIN_FOREGROUND_KEY, FloatingBallService, fetchFloatingStatus } from '../system/FloatingBall';
+import { FLOATING_MAIN_FOREGROUND_KEY, FloatingBallService, FloatingStatus, fetchFloatingStatus } from '../system/FloatingBall';
 
 const DOMAIN: number = 0xD5A2;
 const TAG: string = 'platform/floating-overlay';
@@ -26,6 +26,7 @@ function originOfUrl(raw: string): string {
 @Component
 export struct FloatingBallOverlay {
   voiceControl: boolean = false;
+  embedded: boolean = false;
   @Prop micNote: string = '';
   @Prop micActive: boolean = false;
   @Prop hearing: boolean = false;
@@ -46,6 +47,18 @@ export struct FloatingBallOverlay {
   private closed: boolean = false;
 
   aboutToAppear(): void {
+    if (this.embedded) {
+      // 主界面复用 FloatingBallService 的轮询，不再启动第二个定时器。
+      FloatingBallService.setInlineHandler((status: FloatingStatus | null): string => {
+        if (!status || this.closed) {
+          this.onVoiceTarget('');
+          return '';
+        }
+        this.acceptStatus(status);
+        return this.voiceLine();
+      }, this.onExitMode);
+      return;
+    }
     if (this.mainForeground && !this.voiceControl) {
       this.closeSelf();
       return;
@@ -58,6 +71,7 @@ export struct FloatingBallOverlay {
 
   aboutToDisappear(): void {
     this.closed = true;
+    if (this.embedded) FloatingBallService.setInlineHandler();
     this.onVoiceTarget('');
     if (this.timer >= 0) {
       clearInterval(this.timer);
@@ -90,17 +104,15 @@ export struct FloatingBallOverlay {
         this.onVoiceTarget('');
         return;
       }
-      if (this.voiceControl ? status.realtime !== true : status.enabled !== true) {
+      if (this.voiceControl ? status.realtime !== true || AppStorage.get<boolean>('dshRealtimeInline') === true :
+        status.enabled !== true) {
         this.closeSelf();
         return;
       }
-      this.onVoiceTarget(status.voiceTarget ?? '');
-      this.running = status.deviceRunning === true;
+      this.acceptStatus(status);
       if (status.moveAside === true && this.voiceControl) {
         FloatingBallService.moveAside();
       }
-      this.title = status.deviceIntent || status.title || '空闲';
-      this.content = status.deviceHint || status.content || '';
       if (this.voiceControl) return;
       if (status.bgColor !== undefined && HEX_RE.test(status.bgColor)) {
         this.bgColor = status.bgColor;
@@ -118,8 +130,20 @@ export struct FloatingBallOverlay {
     }
   }
 
+  private acceptStatus(status: FloatingStatus): void {
+    const switching: boolean = this.embedded && AppStorage.get<boolean>('dshFloatingCustomAlive') === true;
+    this.onVoiceTarget(switching ? '' : (status.voiceTarget ?? ''));
+    this.running = status.deviceRunning === true;
+    this.title = status.deviceIntent || status.title || '空闲';
+    this.content = status.deviceHint || status.content || '';
+  }
+
+  private voiceLine(): string {
+    return this.caption || this.micNote || (this.micActive ? '常听中 · ' : '') + this.content;
+  }
+
   private closeSelf(): void {
-    if (this.closed) {
+    if (this.closed || this.embedded) {
       return;
     }
     this.closed = true;
@@ -131,7 +155,7 @@ export struct FloatingBallOverlay {
   }
 
   private openMain(): void {
-    if (this.closed) {
+    if (this.closed || this.embedded) {
       return;
     }
     if (this.voiceControl) {
@@ -197,8 +221,7 @@ export struct FloatingBallOverlay {
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
-        Text(this.caption.length > 0 ? this.caption : (this.micNote.length > 0 ?
-          this.micNote : (this.micActive ? '常听中 · ' : '') + this.content))
+        Text(this.voiceLine())
           .fontSize(this.caption.length > 0 ? 13 : 11)
           .fontColor(this.fgColor)
           .opacity(this.caption.length > 0 ? 1 : 0.82)
